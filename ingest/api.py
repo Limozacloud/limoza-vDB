@@ -33,6 +33,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ingest.component_alias import temporary_cpe_alias
+from ingest.component_map import mapped_cpes
 from ingest.core.cveid import normalize
 from ingest.core.db import get_conn
 from ingest.match import (_sharepoint_product_line, cpe_qualifiers, is_third_party_build,
@@ -124,6 +125,7 @@ def _bulk_match(components: list, host=None) -> list:
             ver = c.get("version") or ""
             rel = c.get("release") or None
             alias = temporary_cpe_alias(c, ver)
+            mapped = mapped_cpes(ident, ver)          # config/component_map.csv
             if ident.startswith("pkg:rpm/") or ident.startswith("pkg:deb/"):
                 _, name, _, quals, _ = parse_purl(ident)
                 # an installed-but-not-running kernel build (active=false, rpm or deb) — the
@@ -183,8 +185,8 @@ def _bulk_match(components: list, host=None) -> list:
                     if cpe_prod in _DOTNET_CPE_PRODUCTS and q.get("other"):
                         metadata["dotnet_framework_product"] = q["other"]
             context_key = json.dumps({"host": host, "metadata": metadata}, sort_keys=True)
-            k = (ident, cpe, alias[0] if alias else None, ver, rel, preferred_track, context_key)
-            if k not in cache and is_third_party_build(ident):
+            k = (ident, cpe, alias[0] if alias else None, tuple(m[0] for m in mapped), ver, rel, preferred_track, context_key)
+            if k not in cache and is_third_party_build(ident) and not mapped:
                 # Not assessable against distro advisories (see is_third_party_build) — report it as
                 # such instead of "compliant". glance sends the build's upstream identity (e.g.
                 # cpe:…:php:php:8.4.24, from the binary inside it) as a separate component.
@@ -210,7 +212,26 @@ def _bulk_match(components: list, host=None) -> list:
                             alias_findings = {}
                         if alias_findings:
                             f, matched_ident, identity_source = alias_findings, alias[0], alias[1]
-                    cache[k] = {"status": "vulnerable" if f else "compliant",
+                    # Maintained mapping package -> CPE(s) (config/component_map.csv)
+                    if not f and mapped:
+                        merged, first = {}, None
+                        for map_cpe, map_reason, map_version in mapped:
+                            try:
+                                part = match(conn, map_cpe, map_version, None, curations,
+                                             servicing_track=preferred_track, host=host,
+                                             component_metadata=metadata)
+                            except Exception:
+                                part = {}
+                            for cve_id, rows in part.items():
+                                merged.setdefault(cve_id, []).extend(rows)
+                            if part and first is None:
+                                first = (map_cpe, map_reason)
+                        if merged:
+                            f, matched_ident, identity_source = merged, first[0], first[1]
+                    # mapped but nothing found: a third-party build stays 'unknown', not 'compliant'
+                    unassessed = not f and bool(mapped) and is_third_party_build(ident)
+                    cache[k] = {"status": "vulnerable" if f else ("unknown" if unassessed else "compliant"),
+                                **({"reason": "third_party_build"} if unassessed else {}),
                                 "remediation": remediation(
                                     f, component=matched_ident, version=ver, preferred_track=preferred_track),
                                 "cves": _fmt(f), "identity_source": identity_source,
