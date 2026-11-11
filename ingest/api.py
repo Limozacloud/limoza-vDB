@@ -241,6 +241,11 @@ def _bulk_match(components: list, host=None) -> list:
                                 "identity_source": "primary", "_matched_component": ident}
             entry = cache[k]
             matched_ident = entry["_matched_component"]
+            # an answer found through the component map is reported under the requested identity;
+            # the CPE it was matched with goes into matched_component
+            via_map = entry.get("identity_source") == "component_map"
+            report_ident = ident if via_map else matched_ident
+            map_extra = {"matched_component": matched_ident} if via_map else {}
 
             def public_entry(value: dict) -> dict:
                 return {field: item for field, item in value.items() if not field.startswith("_")}
@@ -266,7 +271,7 @@ def _bulk_match(components: list, host=None) -> list:
                         # upgrade even when independently matching it makes the CVE disappear.
                         entry = {**entry, "cves": [{**cv, "repo_fixable": False}
                                                    for cv in entry["cves"]]}
-                        results.append({"component": matched_ident, "version": ver, **public_entry(entry), **extra})
+                        results.append({"component": report_ident, "version": ver, **map_extra, **public_entry(entry), **extra})
                         continue
                     rk = (matched_ident, repo_ver, rel, preferred_track, context_key)
                     if rk not in repo_cache:
@@ -284,7 +289,7 @@ def _bulk_match(components: list, host=None) -> list:
                         entry = {**entry, "cves": [{**cv, "repo_fixable": cv["id"] in fixedset}
                                                    for cv in entry["cves"]]}
                         extra["repo_fixed_cves"] = sorted(fixedset)
-            results.append({"component": matched_ident, "version": ver, **public_entry(entry), **extra})
+            results.append({"component": report_ident, "version": ver, **map_extra, **public_entry(entry), **extra})
         return results
     finally:
         conn.close()
