@@ -164,7 +164,7 @@ def parse_purl(purl):
     # can delimit a version.
     at = s.rfind("@")
     if at > s.rfind("/"):
-        body, version = s[:at], s[at + 1:]
+        body, version = s[:at], unquote(s[at + 1:])      # glance percent-encodes + and : in versions
     else:
         body, version = s, ""
     parts = body.split("/")
