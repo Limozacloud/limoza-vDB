@@ -32,6 +32,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from ingest import match_cache, match_jobs
 from ingest.component_map import mapped_identities
 from ingest.core.cveid import normalize
 from ingest.core.db import get_conn
@@ -103,7 +104,7 @@ def _fmt(findings: dict) -> list:
     return out
 
 
-def _bulk_match(components: list, host=None) -> list:
+def _bulk_match(components: list, host=None, positions=None) -> list:
     """Match a batch; identical (ident, version, release) tuples are computed once."""
     conn = get_conn()
     try:
@@ -116,7 +117,11 @@ def _bulk_match(components: list, host=None) -> list:
         # making a Standard-Server record Hotpatch-applicable). glance stamps each component's own host
         # context into its CPE, so each is self-contained; the request-host only fills genuine gaps.
         request_host = dict(host) if isinstance(host, dict) else {}
-        for c in components:
+        cur_pos = None
+        for pos, c in enumerate(components):
+            if positions is not None:   # results added since the last turn belong to the previous input
+                positions.extend([cur_pos] * (len(results) - len(positions)))
+            cur_pos = pos
             purl, cpe = c.get("purl") or "", c.get("cpe") or ""
             # a generic purl (pkg:generic/…) carries no ecosystem and never matches; prefer
             # the CPE then. A real ecosystem purl (rpm/deb/pypi/…) wins over the CPE.
@@ -287,9 +292,52 @@ def _bulk_match(components: list, host=None) -> list:
                                                    for cv in entry["cves"]]}
                         extra["repo_fixed_cves"] = sorted(fixedset)
             results.append({"component": report_ident, "version": ver, **map_extra, **public_entry(entry), **extra})
+        if positions is not None:
+            positions.extend([cur_pos] * (len(results) - len(positions)))
         return results
     finally:
         conn.close()
+
+
+_NO_CACHE_FIELDS = ("release", "servicing_track", "repository_version")
+
+
+def _bulk_match_cached(components: list, host=None, positions=None) -> list:
+    """_bulk_match with the shared result cache in front: known components are answered from it, only
+    the rest is computed (and then stored). Same rows, same order, same `positions` contract."""
+    if host or not match_cache.enabled() or not components:
+        return _bulk_match(components, host, positions)
+    n = len(components)
+    keys = [None] * n
+    for i, c in enumerate(components):
+        if isinstance(c, dict) and not any(c.get(f) for f in _NO_CACHE_FIELDS):
+            purl, cpe = c.get("purl") or "", c.get("cpe") or ""
+            ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
+            if ident:
+                keys[i] = match_cache.make_key(ident, c.get("version") or "")
+    idx = [i for i in range(n) if keys[i]]
+    cached = {}
+    for i, row in zip(idx, match_cache.mget([keys[i] for i in idx])):
+        if row is not None:
+            cached[i] = row
+    miss = [i for i in range(n) if i not in cached]
+    by_miss, pos_m = {}, []
+    if miss:
+        res_m = _bulk_match([components[i] for i in miss], None, pos_m)
+        for p, r in zip(pos_m, res_m):
+            by_miss.setdefault(miss[p], []).append(r)
+    out, out_pos, store = [], [], {}
+    for i in range(n):
+        rows = [cached[i]] if i in cached else by_miss.get(i, [])
+        for r in rows:
+            out.append(r)
+            out_pos.append(i)
+        if i not in cached and keys[i] and len(rows) == 1 and rows[0].get("status") in ("vulnerable", "compliant"):
+            store[keys[i]] = rows[0]
+    match_cache.mset(store)
+    if positions is not None:
+        positions.extend(out_pos)
+    return out
 
 
 _CUR_ACTIONS = ("suppress", "set_status", "set_fixed")
@@ -397,8 +445,53 @@ class Handler(BaseHTTPRequestHandler):
             if _SECRET and not payload:
                 return self._json(401, {"error": "unauthorized"})
             self._json(200, {"curations": _list_curations()})
+        elif self.path == "/match/cache":
+            payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+            if _SECRET and not payload:
+                return self._json(401, {"error": "unauthorized"})
+            self._json(200, match_cache.stats())
+        elif self.path.startswith("/match/jobs/"):
+            payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+            if _SECRET and not payload:
+                return self._json(401, {"error": "unauthorized"})
+            from urllib.parse import parse_qs, urlparse
+            u = urlparse(self.path)
+            parts = u.path.strip("/").split("/")          # match / jobs / <id> [/ results]
+            q = parse_qs(u.query)
+            try:
+                job_id = str(__import__("uuid").UUID(parts[2]))
+            except (IndexError, ValueError):
+                return self._json(404, {"error": "unknown job"})
+            if len(parts) == 3:
+                st = match_jobs.status(job_id)
+                return self._json(200, st) if st else self._json(404, {"error": "unknown job"})
+            if len(parts) == 4 and parts[3] == "results":
+                st = match_jobs.status(job_id)
+                if not st:
+                    return self._json(404, {"error": "unknown job"})
+                if st["status"] != "done":
+                    return self._json(409, {"error": "job not done", **st})
+                try:
+                    page, size = int(q.get("page", ["1"])[0]), int(q.get("size", ["500"])[0])
+                except ValueError:
+                    return self._json(400, {"error": "page and size must be integers"})
+                return self._json(200, match_jobs.results(job_id, page, size))
+            self._json(404, {"error": "not found"})
         else:
             self._json(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+        if _SECRET and not payload:
+            return self._json(401, {"error": "unauthorized"})
+        parts = self.path.strip("/").split("/")
+        if len(parts) == 3 and parts[:2] == ["match", "jobs"]:
+            try:
+                job_id = str(__import__("uuid").UUID(parts[2]))
+            except ValueError:
+                return self._json(404, {"error": "unknown job"})
+            return self._json(200, {"deleted": True}) if match_jobs.delete(job_id) else self._json(404, {"error": "unknown job"})
+        self._json(404, {"error": "not found"})
 
     def do_POST(self):
         payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
@@ -410,8 +503,14 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._json(400, {"error": "invalid json"})
 
+        if self.path == "/match/jobs":
+            try:
+                out = match_jobs.submit(body.get("components"), body.get("host"))
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            return self._json(202, out)
         if self.path == "/match":
-            res = _bulk_match(body.get("components") or [], body.get("host"))
+            res = _bulk_match_cached(body.get("components") or [], body.get("host"))
             self._json(200, {
                 "total": len(res),
                 "vulnerable": sum(1 for r in res if r["status"] == "vulnerable"),
@@ -425,7 +524,9 @@ class Handler(BaseHTTPRequestHandler):
             if not body.get("product") or not body.get("title"):
                 return self._json(400, {"error": "product and title required"})
             try:
-                self._json(201, {"created": True, **_create_lve(body)})
+                out = _create_lve(body)
+                match_cache.bump()
+                self._json(201, {"created": True, **out})
             except Exception as e:
                 self._json(400, {"created": False, "error": str(e)})
         elif self.path == "/add-cve":
@@ -437,12 +538,15 @@ class Handler(BaseHTTPRequestHandler):
             from ingest.addcve import add_many
             with _ADD_CVE_LOCK:                 # one load at a time: two requests must not swap the same rows
                 results = add_many(ids)
+            match_cache.bump()
             self._json(200, {"results": results, "failed": sum(1 for r in results if "error" in r)})
         elif self.path == "/curation":
             if _SECRET and "curation_writer" not in _roles(payload):
                 return self._json(403, {"error": "curation_writer role required"})
             try:
-                self._json(201, {"created": True, **_create_curation(body)})
+                out = _create_curation(body)
+                match_cache.bump()
+                self._json(201, {"created": True, **out})
             except Exception as e:
                 self._json(400, {"created": False, "error": str(e)})
         else:
@@ -457,7 +561,9 @@ def main() -> int:
     if not _SECRET:
         print("WARNING: HASURA_JWT_SECRET not set — REST API is UNAUTHENTICATED", flush=True)
     print(f"limoza-vDB REST API on :{port}  "
-          f"(POST /match · POST /lve · POST /add-cve · POST/GET /curation · GET /healthz)", flush=True)
+          f"(POST /match · POST/GET/DELETE /match/jobs · POST /lve · POST /add-cve · POST/GET /curation · GET /healthz)", flush=True)
+    match_jobs.ensure_tables()
+    match_jobs.start_workers(_bulk_match_cached)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
     return 0
 

@@ -638,3 +638,24 @@ LANGUAGE sql STABLE AS $fn$
   FROM jsonb_array_elements(coalesce(cve_history(c), '[]'::jsonb)) e
   WHERE e->>'event' NOT IN ('advisory_published', 'advisory_updated');
 $fn$;
+
+-- ── asynchronous bulk match jobs (ingest/match_jobs.py) ──────────────────────
+CREATE TABLE IF NOT EXISTS match_job (
+    id          UUID PRIMARY KEY,
+    total       INTEGER NOT NULL,
+    host        JSONB,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS match_job_chunk (
+    job_id      UUID NOT NULL REFERENCES match_job(id) ON DELETE CASCADE,
+    chunk_no    INTEGER NOT NULL,
+    start_idx   INTEGER NOT NULL,
+    components  JSONB NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','done','failed')),
+    results     JSONB,
+    error       TEXT,
+    claimed_at  TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    PRIMARY KEY (job_id, chunk_no)
+);
+CREATE INDEX IF NOT EXISTS idx_match_job_chunk_queued ON match_job_chunk (job_id, chunk_no) WHERE status = 'queued';
