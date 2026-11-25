@@ -159,3 +159,54 @@ def test_extract_reads_the_older_layout_too(monkeypatch, tmp_path):
     rows = list(broadcom.extract(None, {"broadcom": str(tmp_path)}))
     assert [(r[COLS.index("cve_id")], r[COLS.index("introduced")], r[COLS.index("fixed")]) for r in rows] == [
         ("CVE-2025-41239", "11", "12.5.3")]
+
+
+# shaped like VMSA-2026-0011: vCenter / ESX rows, the VCF bundle rows and update-line fixes
+VC_PAGE = f"""<html><body><table>{HEAD}
+{_row("VMware Cloud Foundation, VMware vSphere Foundation", "vCenter", "9.1.x.x", "Any", "CVE-2026-123903, CVE-2026-123904", "9.1.2")}
+{_row("VMware Cloud Foundation, VMware vSphere Foundation", "vCenter", "9.0.x.x", "Any", "CVE-2026-123903", "9.0.2.0300")}
+{_row("VMware vCenter", "N/A", "8.0", "Any", "CVE-2026-123903", "8.0 U3m")}
+{_row("VMware vCenter", "N/A", "7.0", "Any", "CVE-2026-123903", "Contact Broadcom Support if you have an extended support contract")}
+{_row("VMware Cloud Foundation", "vCenter", "5.x", "Any", "CVE-2026-123903", "5.2.5")}
+{_row("VMware Telco Cloud Platform", "vCenter", "3.0, 4.x", "Any", "CVE-2026-123903", "KB463501")}
+{_row("VMware Cloud Foundation, VMware vSphere Foundation", "ESX", "9.1.x.x", "Any", "CVE-2026-123910", "ESXi-9.1.2.0-25946735")}
+{_row("VMware Cloud Foundation, VMware vSphere Foundation", "ESX", "9.0.x.x", "Any", "CVE-2026-123914", "Patch Pending")}
+{_row("VMware ESX", "N/A", "8.0", "Any", "CVE-2026-123910", "ESXi80U3m-25926933")}
+{_row("VMware Cloud Foundation", "ESX", "5.x", "Any", "CVE-2026-123910", "5.2.5")}
+</table></body></html>"""
+
+
+def _extract_vc(monkeypatch, tmp_path):
+    monkeypatch.setattr(cpe_norm, "load", lambda conn: None)
+    monkeypatch.setattr(cpe_norm, "_VP", {("vmware", "vcenter_server"), ("vmware", "esxi")})
+    monkeypatch.setattr(cpe_norm, "_VPU", set())
+    (tmp_path / "advisories").mkdir()
+    (tmp_path / "index.json").write_text(json.dumps({"39626": {"documentId": "VCDSA39626"}}))
+    (tmp_path / "advisories" / "39626.html").write_text(VC_PAGE)
+    return list(broadcom.extract(None, {"broadcom": str(tmp_path)}))
+
+
+def test_esxi_bundle_name_is_a_version_update_lines_are_not():
+    assert matrix.fixed_version("ESXi-9.1.2.0-25946735") == "9.1.2.0"
+    assert matrix.fixed_version("ESXi80U3m-25926933") is None
+    assert matrix.fixed_version("8.0 U3m") is None
+
+
+def test_extract_reads_vcenter_and_esx_fixed_versions(monkeypatch, tmp_path):
+    rows = _extract_vc(monkeypatch, tmp_path)
+    i = {c: COLS.index(c) for c in ("cve_id", "cpe23", "introduced", "fixed")}
+    got = sorted((r[i["cve_id"]], r[i["cpe23"]].split(":")[4], r[i["introduced"]], r[i["fixed"]]) for r in rows)
+    assert got == [
+        ("CVE-2026-123903", "vcenter_server", "9.0", "9.0.2.0300"),
+        ("CVE-2026-123903", "vcenter_server", "9.1", "9.1.2"),
+        ("CVE-2026-123904", "vcenter_server", "9.1", "9.1.2"),
+        ("CVE-2026-123910", "esxi", "9.1", "9.1.2.0"),
+    ]
+    assert {r[i["cpe23"]] for r in rows if ":esxi:" in r[i["cpe23"]]} == {"cpe:2.3:o:vmware:esxi:*:*:*:*:*:*:*:*"}   # NVD: operating system
+
+
+def test_vcenter_esx_skip_vcf_bundle_update_lines_kb_and_pending(monkeypatch, tmp_path):
+    rows = _extract_vc(monkeypatch, tmp_path)
+    fixed = {r[COLS.index("fixed")] for r in rows}
+    assert not fixed & {"5.2.5", "8.0 U3m", "KB463501", "Patch Pending"}
+    assert "CVE-2026-123914" not in {r[COLS.index("cve_id")] for r in rows}

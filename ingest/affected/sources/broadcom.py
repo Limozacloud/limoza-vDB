@@ -5,6 +5,9 @@ The Response Matrix of each advisory page names the affected version line(s) and
     VMware Tools | 12.x.x, 11.x.x | Windows, Linux | CVE-2025-41244 | 12.5.4
     → cpe:2.3:a:vmware:tools, introduced 11, fixed 12.5.4
 
+vCenter (vcenter_server) and ESX (esxi) are read the same way (VMSA-2026-0011): a fix named 9.1.2 or ESXi-9.1.2.0-25946735
+is a version; "8.0 U3m", KB numbers and the VCF 5.x bundle rows are skipped (NVD keeps the 8.0 line as update letters).
+
 NVD lists only open_vm_tools for these CVEs and the CNA records name the product inconsistently with
 wildcard versions, so this is the version-precise source for VMware Tools. Rows with a fixed version that
 is not a version (Unaffected, KB numbers, Patch Pending), products without a mapping and rows that run
@@ -25,7 +28,16 @@ _PRODUCTS = {
     "vmware tools": ("vmware", "tools"),
     "vmware workstation": ("vmware", "workstation"),
     "vmware workstation pro": ("vmware", "workstation"),
+    "vcenter": ("vmware", "vcenter_server"),
+    "vmware vcenter": ("vmware", "vcenter_server"),
+    "esx": ("vmware", "esxi"),
+    "vmware esx": ("vmware", "esxi"),
 }
+# vCenter and ESX also appear with the VMware Cloud Foundation version (vCenter 5.x -> VCF 5.2.5): that is the VCF bundle,
+# not a vCenter/ESXi version. Their own lines are 7, 8 and 9, so a lower bound below 7 is never a vCenter/ESXi row.
+_MIN_MAJOR = {"vcenter_server": 7, "esxi": 7}
+# NVD files ESXi as an operating system (cpe:2.3:o:vmware:esxi), everything else here as an application
+_PART = {"esxi": "o"}
 
 
 def _product(r):
@@ -65,7 +77,9 @@ def extract(conn, dirs):
             fixed, intro = fixed_version(r["fixed"]), lower_bound(r["version"])
             if not prod or not fixed or intro is None or not _applies_to_windows(r["running_on"]):
                 continue
-            cpe = cpe_norm.canonical(f"cpe:2.3:a:{prod[0]}:{prod[1]}:*:*:*:*:*:*:*:*")[0]
+            if int(intro.split(".")[0]) < _MIN_MAJOR.get(prod[1], 0):
+                continue
+            cpe = cpe_norm.canonical(f"cpe:2.3:{_PART.get(prod[1], 'a')}:{prod[0]}:{prod[1]}:*:*:*:*:*:*:*:*")[0]
             if not cpe:
                 continue
             for cid in r["cves"]:

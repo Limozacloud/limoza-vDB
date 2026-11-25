@@ -13,6 +13,9 @@ from html.parser import HTMLParser
 _CVE = re.compile(r"CVE-\d{4}-\d{4,}")
 _FOOTNOTE = re.compile(r"\s*\[\d+\]")
 _VERSION = re.compile(r"^\d+(?:\.\d+)*$")
+# an ESX fix is named by its patch bundle: ESXi-9.1.2.0-25946735 -> version 9.1.2.0 (the build number is dropped).
+# ESXi80U3m-25926933 names an update line, not a version: no match.
+_ESXI_BUNDLE = re.compile(r"^ESXi-(\d+(?:\.\d+)+)-\d+$")
 _PREFIX = re.compile(r"^\s*(\d+(?:\.\d+)*)")
 # the column layouts seen on the portal: "Product" or "VMware Product", "CVE" or "CVE Identifier", with or
 # without a "Component" column
@@ -114,6 +117,10 @@ def lower_bound(version_cell: str):
 
 
 def fixed_version(cell: str):
-    """The fixed version when the cell is one, else None ('Unaffected', 'N/A', 'KB92148', 'Patch Pending')."""
+    """The fixed version when the cell is one (or an ESXi-x.y.z.w-build bundle name), else None
+    ('Unaffected', 'N/A', 'KB92148', 'Patch Pending', '8.0 U3m')."""
     cell = (cell or "").strip()
+    bundle = _ESXI_BUNDLE.match(cell)
+    if bundle:
+        return bundle.group(1)
     return cell if _VERSION.match(cell) else None
