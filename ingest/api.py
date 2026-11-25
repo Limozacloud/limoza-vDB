@@ -32,8 +32,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from ingest.component_alias import temporary_cpe_alias
-from ingest.component_map import mapped_cpes
+from ingest.component_map import mapped_identities
 from ingest.core.cveid import normalize
 from ingest.core.db import get_conn
 from ingest.match import (_sharepoint_product_line, cpe_qualifiers, is_third_party_build,
@@ -124,8 +123,7 @@ def _bulk_match(components: list, host=None) -> list:
             ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
             ver = c.get("version") or ""
             rel = c.get("release") or None
-            alias = temporary_cpe_alias(c, ver)
-            mapped = mapped_cpes(ident, ver)          # config/component_map.csv
+            mapped = mapped_identities(c, ident, ver)          # config/component_map.csv: the one place for name gaps
             if ident.startswith("pkg:rpm/") or ident.startswith("pkg:deb/"):
                 _, name, _, quals, _ = parse_purl(ident)
                 # an installed-but-not-running kernel build (active=false, rpm or deb) — the
@@ -185,7 +183,7 @@ def _bulk_match(components: list, host=None) -> list:
                     if cpe_prod in _DOTNET_CPE_PRODUCTS and q.get("other"):
                         metadata["dotnet_framework_product"] = q["other"]
             context_key = json.dumps({"host": host, "metadata": metadata}, sort_keys=True)
-            k = (ident, cpe, alias[0] if alias else None, tuple(m[0] for m in mapped), ver, rel, preferred_track, context_key)
+            k = (ident, cpe, tuple(m.identity for m in mapped), ver, rel, preferred_track, context_key)
             if k not in cache and is_third_party_build(ident) and not mapped:
                 # Not assessable against distro advisories (see is_third_party_build) — report it as
                 # such instead of "compliant". glance sends the build's upstream identity (e.g.
@@ -198,40 +196,39 @@ def _bulk_match(components: list, host=None) -> list:
                               host=host, component_metadata=metadata)
                     matched_ident = ident
                     identity_source = "primary"
-                    # Compatibility path for components already present in legacy inventory
-                    # under a reviewed generic PURL/name. It does not scan the host or create
-                    # records, and avoids treating a known-compliant PURL as an unsupported one.
-                    if not f and alias and alias[0] != ident:
-                        try:
-                            alias_findings = match(
-                                conn, alias[0], ver, rel, curations,
-                                servicing_track=preferred_track, host=host,
-                                component_metadata=metadata,
-                            )
-                        except Exception:
-                            alias_findings = {}
-                        if alias_findings:
-                            f, matched_ident, identity_source = alias_findings, alias[0], alias[1]
-                    # Maintained mapping package -> CPE(s) (config/component_map.csv)
-                    if not f and mapped:
-                        merged, first = {}, None
-                        for map_cpe, map_reason, map_version in mapped:
+                    # config/component_map.csv: ask the extra identities of this component. `fallback` rows only
+                    # when the own identity found nothing, `merge` rows always (only CVEs that are new are added).
+                    also = []
+                    had_own = bool(f)                              # the own identity found CVEs itself
+                    todo = [m for m in mapped if m.mode == "merge" or not f]
+                    if todo:
+                        merged, first = dict(f), None
+                        for m in todo:
                             try:
-                                part = match(conn, map_cpe, map_version, None, curations,
-                                             servicing_track=preferred_track, host=host,
+                                part = match(conn, m.identity, m.version, rel if m.identity.startswith("pkg:") else None,
+                                             curations, servicing_track=preferred_track, host=host,
                                              component_metadata=metadata)
                             except Exception:
                                 part = {}
-                            for cve_id, rows in part.items():
-                                merged.setdefault(cve_id, []).extend(rows)
-                            if part and first is None:
-                                first = (map_cpe, map_reason)
-                        if merged:
-                            f, matched_ident, identity_source = merged, first[0], first[1]
+                            added = [cve_id for cve_id in part if cve_id not in merged]
+                            for cve_id in added:
+                                merged[cve_id] = list(part[cve_id])
+                            if added:
+                                if had_own:
+                                    also.append(m.identity)        # only reported when it ADDED to the own answer
+                                if first is None:
+                                    first = m
+                        if first is not None:
+                            if f:                                  # own identity found CVEs too: it stays the answer's identity
+                                identity_source = "primary"
+                            else:
+                                matched_ident, identity_source = first.identity, first.reason
+                            f = merged
                     # mapped but nothing found: a third-party build stays 'unknown', not 'compliant'
                     unassessed = not f and bool(mapped) and is_third_party_build(ident)
                     cache[k] = {"status": "vulnerable" if f else ("unknown" if unassessed else "compliant"),
                                 **({"reason": "third_party_build"} if unassessed else {}),
+                                **({"also_matched": also} if also else {}),
                                 "remediation": remediation(
                                     f, component=matched_ident, version=ver, preferred_track=preferred_track),
                                 "cves": _fmt(f), "identity_source": identity_source,
@@ -243,7 +240,7 @@ def _bulk_match(components: list, host=None) -> list:
             matched_ident = entry["_matched_component"]
             # an answer found through the component map is reported under the requested identity;
             # the CPE it was matched with goes into matched_component
-            via_map = entry.get("identity_source") == "component_map"
+            via_map = entry["_matched_component"] != ident     # found under a mapped identity: report the requested one
             report_ident = ident if via_map else matched_ident
             map_extra = {"matched_component": matched_ident} if via_map else {}
 
