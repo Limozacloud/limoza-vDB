@@ -1232,7 +1232,37 @@ def _kb_num(kb):
     return int(m.group(0)) if m else -1
 
 
-def _legacy_remediation(findings: dict, by_kb: bool = False):
+_FIX_STREAM = re.compile(r"\.el(\d+)_(\d+)(?![\d])", re.I)
+
+
+def _host_el(component):
+    """(major, minor) of an rpm host from the distro= qualifier of its purl (redhat-9.8 → (9, 8)),
+    or None when the purl carries no RHEL-family distro with a minor."""
+    if not (component or "").startswith("pkg:rpm/"):
+        return None
+    try:
+        _, _, _, quals, _ = parse_purl(component)
+    except Exception:
+        return None
+    m = _RPM_DISTRO.match(quals.get("distro") or "")
+    return (int(m.group(1)), int(m.group(2))) if m and m.group(2) else None
+
+
+def _not_newer_stream(hits, host_el):
+    """Drop fixes that live in a RHEL minor stream NEWER than the host's own minor (a RHEL 9.8 host
+    is not asked to take an el9_9 build); a CVE that is only fixed in a newer stream keeps it."""
+    if not host_el:
+        return hits
+    keep = []
+    for h in hits:
+        m = _FIX_STREAM.search(h[2] or "")
+        if m and int(m.group(1)) == host_el[0] and int(m.group(2)) > host_el[1]:
+            continue
+        keep.append(h)
+    return keep or hits
+
+
+def _legacy_remediation(findings: dict, by_kb: bool = False, host_el=None):
     """The single highest fix that closes a matched component's fixable CVEs, and which CVE
     demands it — so a caller can say "upgrade to X → closes N". `findings` is the dict match()
     returns ({cve: [(src, status, fixed, fix_kb, scheme), …]}).
@@ -1260,7 +1290,7 @@ def _legacy_remediation(findings: dict, by_kb: bool = False):
                 if candidate not in ambiguous:
                     ambiguous.append(candidate)
             continue
-        cand = [h for h in applicable if h[2]]              # applicable hits with a fix
+        cand = _not_newer_stream([h for h in applicable if h[2]], host_el)   # applicable hits with a fix
         if not cand:
             unfixed += 1
             continue
@@ -1351,7 +1381,7 @@ def remediation(findings: dict, component=None, version=None, preferred_track=No
         # KB number instead of the build string (parse_cpe folds .net / .net_core → .net_framework).
         by_kb = bool(component and component.startswith("cpe:")
                      and (parse_cpe(component)[0] or "").split(":")[4:5] == [".net_framework"])
-        return _legacy_remediation(findings, by_kb=by_kb)
+        return _legacy_remediation(findings, by_kb=by_kb, host_el=_host_el(component))
 
     by_track = {track: _sql_server_track_remediation(findings, track) for track in ("gdr", "cu")}
     inferred_track = _sql_server_track(installed_version)
