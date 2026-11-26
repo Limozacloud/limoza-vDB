@@ -21,8 +21,9 @@ from ingest.affected.sources import (almalinux, broadcom, cvelistv5, debian, ghs
 # so redhat must come first; otherwise each source owns its own slice.
 # `nvd` is the authoritative cpe lane (NVD configurations); `lve` materialises the
 # user-defined lve table → affected (truncate-safe re-seed).
-EXTRACTORS = (redhat, suse, ubuntu, debian, almalinux, rocky, oracle, cvelistv5,
-              microsoft, broadcom, nvd, osv, ghsa, github_repo, nodejs, lve)
+# `cvelistv5` runs after the generic sources: its fill-in rows are only for CVEs they do not cover.
+EXTRACTORS = (redhat, suse, ubuntu, debian, almalinux, rocky, oracle,
+              microsoft, broadcom, nvd, osv, ghsa, github_repo, nodejs, cvelistv5, lve)
 BATCH = 5_000
 _COLS = ",".join(COLS)
 
