@@ -121,7 +121,7 @@ def _evidence_cves(value) -> list:
 
 def _attach_evidence(entry: dict, cves: list, evidence=None, reason=None) -> dict:
     """Add `canonical_component` + per-CVE `evidence` to a cache entry when evidence was requested.
-    Without vendor evidence (cpe / generic / alias / third-party / error) each CVE is `unsupported`."""
+    Without a supported evidence path each CVE is `unsupported`."""
     if cves:
         entry["canonical_component"] = canonical_purl(entry["_matched_component"])
         entry["evidence"] = evidence if evidence is not None else [
@@ -145,6 +145,12 @@ def _bulk_match(components: list, host=None, evidence_cves=None) -> list:
         request_host = dict(host) if isinstance(host, dict) else {}
         for c in components:
             purl, cpe = c.get("purl") or "", c.get("cpe") or ""
+            if not isinstance(cpe, str):
+                invalid = _attach_evidence({"_matched_component": purl}, evidence_cves, reason="invalid_cpe")
+                invalid.pop("_matched_component")
+                results.append({"component": purl, "version": c.get("version"), "status": "unknown", "cves": [],
+                                "error": "cpe must be one observed CPE string", **invalid})
+                continue
             # a generic purl (pkg:generic/…) carries no ecosystem and never matches; prefer
             # the CPE then. A real ecosystem purl (rpm/deb/pypi/…) wins over the CPE.
             ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
@@ -208,8 +214,10 @@ def _bulk_match(components: list, host=None, evidence_cves=None) -> list:
                         host["architecture"] = q["target_hw"]
                     if cpe_prod in _DOTNET_CPE_PRODUCTS and q.get("other"):
                         metadata["dotnet_framework_product"] = q["other"]
-            context_key = json.dumps({"host": host, "metadata": metadata}, sort_keys=True)
-            k = (ident, cpe, alias[0] if alias else None, ver, rel, preferred_track, context_key)
+            installation_context = c.get("installation_context") if evidence_cves else None
+            context_key = json.dumps([host, metadata, installation_context], sort_keys=True)
+            k = (ident, cpe, purl if evidence_cves else None, alias[0] if alias else None,
+                 ver, rel, preferred_track, context_key)
             if k not in cache and is_third_party_build(ident):
                 # Not assessable against distro advisories (see is_third_party_build) — report it as
                 # such instead of "compliant". glance sends the build's upstream identity (e.g.
@@ -220,11 +228,13 @@ def _bulk_match(components: list, host=None, evidence_cves=None) -> list:
                     evidence_cves, reason="third_party_build")
             if k not in cache:
                 try:
-                    # Vendor evidence exists only for real ecosystem purls; a CPE or generic purl
-                    # identity reports `unsupported` rather than a guessed verdict.
-                    evidence, evidence_reason = None, ("cpe_identity" if ident.startswith("cpe:")
-                                                       else "generic_identity")
-                    if evidence_cves and ident.startswith("pkg:") and not ident.startswith("pkg:generic/"):
+                    evidence, evidence_reason = None, "generic_identity"
+                    if evidence_cves and ident.startswith("cpe:"):
+                        f, evidence = match_with_evidence(
+                            conn, ident, evidence_cves, ver, rel, curations, observed_purl=purl,
+                            servicing_track=preferred_track, host=host, component_metadata=metadata,
+                            installation_context=installation_context)
+                    elif evidence_cves and ident.startswith("pkg:"):
                         f, evidence = match_with_evidence(conn, ident, evidence_cves, ver, rel, curations)
                     else:
                         f = match(conn, ident, ver, rel, curations, servicing_track=preferred_track,
@@ -269,6 +279,10 @@ def _bulk_match(components: list, host=None, evidence_cves=None) -> list:
             # version fixes (same comparator, vendor scoping, epoch, curations as the real match).
             repo_ver = c.get("repository_version")
             extra = {}
+            if evidence_cves and (cpe or purl.startswith("pkg:generic/")):
+                extra.update(observed_cpe=cpe or None, observed_purl=purl or None)
+                if installation_context is not None:
+                    extra["installation_context"] = installation_context
             if repo_ver:
                 extra["repository_version"] = repo_ver
                 extra["repo_fixed_cves"] = []

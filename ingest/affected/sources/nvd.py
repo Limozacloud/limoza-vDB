@@ -19,6 +19,8 @@ import glob
 import json
 from pathlib import Path
 
+from psycopg2.extras import Json
+
 from ingest.affected import cpe_norm, row
 from ingest.affected import status as st
 
@@ -41,9 +43,11 @@ def _matches(cfgs):
         while stack:
             n = stack.pop()
             stack.extend(n.get("children") or [])
+            simple = (len(cfg["nodes"]) == 1 and n is cfg["nodes"][0] and not n.get("children")
+                      and not cfg.get("negate") and not n.get("negate") and n.get("operator") == "OR")
             for m in n.get("cpeMatch") or []:
                 if m.get("vulnerable"):
-                    yield m
+                    yield m, simple
 
 
 def _file_rows(d: dict):
@@ -52,7 +56,7 @@ def _file_rows(d: dict):
     if not cid:
         return
     seen = set()
-    for m in _matches(cve.get("configurations")):
+    for m, simple in _matches(cve.get("configurations")):
         cpe = _norm_cpe(m.get("criteria"))
         if not cpe:
             continue
@@ -75,10 +79,16 @@ def _file_rows(d: dict):
         if key in seen:
             continue
         seen.add(key)
+        data = None
+        if (simple and m.get("criteria") == "cpe:2.3:a:google:brotli:*:*:*:*:*:*:*:*"
+                and m.get("versionStartIncluding") and not m.get("versionStartExcluding")
+                and not (end_excl and end_incl)):
+            data = Json({"criteria": m["criteria"], "matchCriteriaId": m.get("matchCriteriaId"),
+                         "affected_from": m["versionStartIncluding"]})
         yield row(cve_id=cid, coord="cpe", cpe23=cpe, package=cpe.split(":")[4],
                   introduced=intro, fixed=fixed, last_affected=last,
                   version_scheme="generic", status=st.AFFECTED,
-                  source=SOURCE, status_source="own", origin=ORIGIN)
+                  source=SOURCE, status_source="own", origin=ORIGIN, source_data=data)
 
 
 def extract(conn, dirs):

@@ -17,6 +17,8 @@ _VP = None       # {(vendor, product)}
 _VPU = None      # {(vendor, product, update)}
 _VAGUE = {"*", "-", ""}
 _SPLIT = re.compile(r"(.+?)_(r2|sp\d+)$")
+_MSRC_RUNTIME = re.compile(r"cpe:2\.3:a:microsoft:\.net_([0-9]+\.[0-9]+)_installed_on_"
+                           r"(windows|linux|mac_os)(?::\*){8}", re.I)
 # product-name qualifiers that don't affect product identity (arch / core / SP / CU / edition)
 _QUAL = re.compile(
     r"\s*\(server core[^)]*\)|\s*\((?:32|64)-bit editions?\)"
@@ -24,6 +26,14 @@ _QUAL = re.compile(
     r"|\s+for (?:32|64)-bit editions?|\s+(?:32|64)-bit editions?"
     r"|\s+service pack \d+|\s+cumulative update \d+|\s+version \d+\.\d.*$"
     r"|\s+gold\b", re.I)
+
+
+def msrc_runtime(raw, name):
+    """Only MSRC's named modern runtime stream/platform, never Framework, SDK or desktop."""
+    m = _MSRC_RUNTIME.fullmatch((raw or "").lower())
+    if m and (name or "").lower() == f".net {m[1]} installed on {m[2].replace('_', ' ')}":
+        return m.groups()
+    return None
 
 
 def load(conn) -> None:

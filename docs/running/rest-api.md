@@ -126,7 +126,54 @@ the `binary` package or the `source` package fallback (`upstream=`, typical for 
 | `suppressed` | a curation rule suppressed the vendor rows |
 | `inconclusive` | one of: only under-investigation/unknown rows; a fix that could not be compared; a SUSE `not_affected` for another service pack; an `unproven_override` (see above) |
 | `no_record` | no in-scope vendor record — a coverage gap, **not** proof of compliance |
-| `unsupported` | no vendor evidence for this identity; `reason` is `cpe_identity`, `generic_identity`, `alias_identity`, `third_party_build` or `error` |
+| `unsupported` | the identity cannot supply evidence; `reason` distinguishes an unsupported product, an invalid or conflicting observation, an alias, a third-party build, or an error |
+
+**Generic PURLs and observed CPEs.** Supply the actual CPE from the same installation, not one
+constructed from the package name. The result echoes `observed_purl` and `observed_cpe` for this
+route. Only these identities currently provide CPE range evidence:
+
+| Observed identity | Required vendor evidence |
+|---|---|
+| `google:brotli` application CPE, alone or with `pkg:generic/brotli` at the same version | A simple NVD range for the Google implementation with an explicit inclusive lower bound. Conditional configurations and ranges from other streams cannot certify a fix. |
+| `pkg:generic/dotnet` and a matching `microsoft:.net` application CPE | MSRC's original product ID, the installed release stream and platform, and a corroborated vendor range. For Brotli, [Microsoft's runtime advisory](https://github.com/dotnet/announcements/issues/494) supplies the bounds for 8.0, 9.0, 10.0 and the named .NET 11 runtime packages. |
+
+If the observed CPE lacks context, send `installation_context` **on that component**, for example:
+
+```json
+{"evidence_cves":["CVE-2026-111497"],"components":[{
+  "purl":"pkg:generic/dotnet@3.1.32", "version":"3.1.32",
+  "cpe":"cpe:2.3:a:microsoft:.net:3.1.32:*:*:*:*:*:*:3.0.0",
+  "installation_context":{"platform":"windows","architecture":"x64",
+                          "windows_product":"windows_server_2019","windows_installation_type":"server"}
+}]}
+```
+
+`platform` accepts `windows`, `linux` or `macos`; `windows_product` and
+`windows_installation_type` are optional Windows constraints. Send only current installation
+observations. The API echoes this context without rewriting the CPE, rejects contradictory fields,
+and does not fill evidence gaps from the request-level `host`. Glance's `3.0.0` family token is
+valid for `3.1.32`; only the installed version selects the `3.1` vendor stream.
+
+For .NET 11, exact NuGet package identities distinguish the ordinary runtime and Mono
+(`>= 11.0.0-preview.1`) from the listed NativeAOT packages and `Microsoft.DotNet.ILCompiler`
+(`>= 11.0.0-preview.1.26104.118`). Both intervals end **before** `11.0.0-rc.3.26522.148`.
+The shared-runtime CPE path additionally requires a listed platform and installation architecture.
+MSRC's `11.0.100-rc.3.26522.148` build is retained as provenance, **not** used as the runtime threshold.
+In Microsoft NuGet evidence, `introduced`, `fixed` and `last_affected` are the boundaries used
+for the verdict after curation. `vendor_range` preserves the same three fields as originally
+stored; `source_data` describes the vendor advisory, not the local override.
+
+A `.net` CPE alone cannot distinguish the runtime from the desktop runtime. Framework, desktop,
+SDK, targeting packs and embedded host products do not inherit runtime verdicts. For example, an
+observed .NET 6.0 installation with only a .NET 8.0 record for the requested CVE has `no_record`,
+not `fixed`. Missing vendor bounds, unverified applicability or a conflict with the finding leave
+the evidence `inconclusive`; inspect each record's `outcome`. A `suppressed` or `wont_fix` verdict
+is not a fix. An older API's missing `evidence` field is not a verdict either.
+
+On deployment, rebuild the Microsoft and NVD affected records (`vdb affected microsoft nvd`) to
+populate the source metadata. No schema migration is required. `affected_id` belongs to the
+queried instance and rebuild; do not reuse evidence across instances or snapshots. The API does
+not verify inventory freshness or installation paths; the caller must still check both.
 
 `canonical_component` rewrites a reviewed inventory namespace to the one vDB stores the vendor's
 rows under (version and qualifiers unchanged), so a consumer can join `affected.purl` without

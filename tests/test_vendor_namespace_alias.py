@@ -213,9 +213,9 @@ def test_suse_not_affected_for_another_service_pack_is_not_proof():
         (4705057985, "foreign_lane"), (4705061600, "unproven_override")}
 
 
-def test_evidence_is_rejected_for_cpe_and_unsupported_for_third_party():
-    with pytest.raises(ValueError):
-        match_with_evidence(_Conn({}), "cpe:2.3:a:google:brotli:1.0.9:*:*:*:*:*:*:*", [CVE], curations={})
+def test_missing_cpe_record_and_unsupported_third_party():
+    assert match_with_evidence(_Conn({}), "cpe:2.3:a:google:brotli:1.0.9:*:*:*:*:*:*:*", [CVE], curations={}) == (
+        {}, [{"id": CVE, "verdict": "no_record", "records": []}])
     remi = "pkg:rpm/ol/php-cli@8.4.24-1.el8.remi?distro=ol-8.10&vendor=Remi"
     assert match_with_evidence(_Conn({}), remi, [CVE], curations={}) == (
         {}, [{"id": CVE, "verdict": "unsupported", "reason": "third_party_build", "records": []}])
@@ -328,12 +328,11 @@ def test_api_returns_canonical_component_and_evidence(bulk):
     assert ev["verdict"] == "fixed" and ev["records"][0]["affected_id"] == 4729594829
 
 
-def test_api_evidence_is_unsupported_for_cpe_and_error(bulk):
+def test_api_distinguishes_cpe_without_a_record_from_error(bulk):
     cpe = {"cpe": "cpe:2.3:a:google:brotli:1.0.9:*:*:*:*:*:*:*", "version": "1.0.9"}
     no_version = {"purl": "pkg:rpm/ol/brotli?distro=ol-8.10"}
     res_cpe, res_err = bulk({}, [cpe, no_version], [CVE])
-    assert res_cpe["evidence"] == [{"id": CVE, "verdict": "unsupported", "reason": "cpe_identity",
-                                    "records": []}]
+    assert res_cpe["evidence"] == [{"id": CVE, "verdict": "no_record", "records": []}]
     assert res_err["status"] == "unknown" and res_err["evidence"][0]["reason"] == "error"
 
 

@@ -17,6 +17,7 @@ from univers.versions import (AlpineLinuxVersion, ComposerVersion, DebianVersion
                                GenericVersion, GolangVersion, MavenVersion, NugetVersion,
                                PypiVersion, RpmVersion, RubygemsVersion, SemverVersion)
 
+from ingest.match import cpe_evidence
 from ingest.match.vendor_alias import distro_vendor, rhel_family_release
 
 SCHEME = {
@@ -989,7 +990,7 @@ def _java_row(host_line, update_field, intro, fixed, last):
 
 
 def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
-              host=None, component_metadata=None):
+              host=None, component_metadata=None, *, trace=None):
     """Match a CPE 2.3 string (from a binary/registry cataloger) against the cpe lane."""
     key, cv = parse_cpe(cpe)
     version = version or cv
@@ -1025,8 +1026,9 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
     fam = _ms_family(pkg)
     host_major = _ms_major(version) if fam else None
     host_sharepoint_edition = _sharepoint_edition(version) if pkg == 'sharepoint_server' else None
+    proof_cols = ", id" if trace is not None else ""
     cols = ("SELECT cve_id, source, introduced, fixed, last_affected, version_scheme, status, fix_kb, "
-            "split_part(cpe23, ':', 5), source_data FROM affected WHERE coord = 'cpe' ")
+            f"split_part(cpe23, ':', 5), source_data{proof_cols} FROM affected WHERE coord = 'cpe' ")
     if java:
         # every row of the product (+ Oracle's CNA java_se records) — "and earlier" needs all
         # update keys, not the host's exact one. (ecosystem, package) index; ~8k rows per product.
@@ -1045,7 +1047,13 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
     by_cve = {}
     with conn.cursor() as cur:
         cur.execute(sql, params)
-        for cid, src, intro, fixed, last, scheme, status, kb, product, source_data in cur.fetchall():
+        for cid, src, intro, fixed, last, scheme, status, kb, product, source_data, *ids in cur.fetchall():
+            if isinstance(source_data, dict) and source_data.get("runtime_packages"):
+                if not component_metadata.get("observed_dotnet_runtime"):
+                    continue
+                if source_data.get("affected_from") and (
+                        version.split(".")[:2] != source_data["affected_from"].split(".")[:2]):
+                    continue
             if java:
                 scaled = _java_row(java[0], product, intro, fixed, last)   # product = update field
                 if scaled is None:
@@ -1077,6 +1085,20 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
             ctx = _curate(cid, {"coord": "cpe", "ecosystem": None, "package": pkg, "cpe23": key,
                                 "release": None, "source": src, "status": status,
                                 "fixed": fixed, "introduced": intro, "last_affected": last}, curations)
+            if trace is not None and cid in trace:
+                record = {"affected_id": ids[0], "source": src, "cpe23": key, "version_scheme": scheme,
+                          "applicability": applicability, "introduced": intro, "fixed": fixed,
+                          "last_affected": last, "status": status, "fix_kb": kb}
+                scope = cpe_evidence.record_scope(version, record, component_metadata)
+                if scope is not None:
+                    if ctx is None:
+                        outcome = "suppressed"
+                    else:
+                        effective = {k: ctx[k] for k in ("introduced", "fixed", "last_affected", "status")}
+                        if any(record[k] != v for k, v in effective.items()):
+                            record.update(effective, curated=True)
+                        outcome = cpe_evidence.range_outcome(version, record) if scope == "in_scope" else scope
+                    trace[cid].append(dict(record, outcome=outcome))
             if ctx is None:
                 continue                                          # suppressed by a curation rule
             by_cve.setdefault(cid, []).append(
@@ -1154,16 +1176,38 @@ def _not_vulnerable_outcome(scheme, installed, introduced, fixed, status):
     return "meets_fix" if fixed else "outside_range"   # at/above the fix, or past last_affected
 
 
-def match_with_evidence(conn, purl, cves, version=None, release=None, curations=None):
-    """match() for a purl component plus per-CVE vendor evidence for each id in `cves`.
+def match_with_evidence(conn, purl, cves, version=None, release=None, curations=None, *,
+                        observed_purl=None, servicing_track=None, host=None, component_metadata=None,
+                        installation_context=None):
+    """match() plus per-CVE vendor evidence for each id in `cves`.
 
     → (findings, [{"id", "verdict", "records"}, …] in `cves` order). `verdict` is one of
     vulnerable | fixed | not_affected | wont_fix | suppressed | inconclusive | no_record."""
     if purl.startswith("cpe:"):
-        raise ValueError("evidence is only available for purl components")
+        reason = cpe_evidence.observation_reason(purl, observed_purl, version)
+        if not reason:
+            scope, reason = cpe_evidence.installation_scope(purl, installation_context)
+            if not reason:
+                host = scope
+                component_metadata = {**(component_metadata or {}), **scope,
+                                      "observed_dotnet_runtime": bool(observed_purl and
+                                                                     observed_purl.startswith("pkg:generic/dotnet@"))}
+        trace = None if reason else {cid: [] for cid in cves}
+        findings = match_cpe(conn, purl, version, curations, servicing_track, host, component_metadata, trace=trace)
+        if trace is None:
+            return findings, [{"id": cid, "verdict": "unsupported", "reason": reason, "records": []} for cid in cves]
+        return findings, [{"id": cid, "verdict": cpe_evidence.verdict(records, cid in findings), "records": records}
+                          for cid, records in trace.items()]
     if is_third_party_build(purl):
         return {}, [{"id": cid, "verdict": "unsupported", "reason": "third_party_build", "records": []}
                     for cid in cves]
+    if purl.startswith("pkg:generic/"):
+        findings = match(conn, purl, version, release, curations)
+        return findings, [{"id": cid, "verdict": "unsupported", "reason": "generic_identity", "records": []}
+                          for cid in cves]
+    if purl.startswith("pkg:nuget/") and version and parse_purl(purl)[2] not in (None, version):
+        return match(conn, purl, version, release, curations), [
+            {"id": cid, "verdict": "unsupported", "reason": "version_conflict", "records": []} for cid in cves]
     if curations is None:
         curations = load_curations(conn)
     trace = {cid: [] for cid in cves}
@@ -1171,8 +1215,12 @@ def match_with_evidence(conn, purl, cves, version=None, release=None, curations=
     evidence = []
     for cid in trace:
         records = trace[cid]
+        if purl.startswith("pkg:nuget/") and any(r["source"] == "microsoft" for r in records):
+            verdict = cpe_evidence.verdict(records, cid in findings)
+        else:
+            verdict = "vulnerable" if cid in findings else _evidence_verdict(records)
         evidence.append({"id": cid,
-                         "verdict": "vulnerable" if cid in findings else _evidence_verdict(records),
+                         "verdict": verdict,
                          "records": records})
     return findings, evidence
 
@@ -1211,8 +1259,10 @@ def _match_purl(conn, purl, version, release, curations, trace=None):
     # rpm: scope the shared elN pool to the host's own vendor (+ RH baseline) so a clone's
     # vendor-specific rows (Oracle ksplice, …) don't leak in. Unknown vendor → None → no filter.
     sources = _rpm_sources(release or quals.get("distro"), namespace) if (ptype == "rpm" and not suse) else None
+    nuget_proof = eco == "nuget" and trace is not None
+    proof_col = ", source_data" if nuget_proof else ""
     base = ("SELECT cve_id, source, release, introduced, fixed, last_affected, "
-            "version_scheme, status, status_raw, module_stream, id FROM affected "
+            f"version_scheme, status, status_raw, module_stream, id{proof_col} FROM affected "
             "WHERE ecosystem = %s AND lower(package) = %s ")
     if suse:                                         # SUSE → fetch its own rows; never the RHEL-
         #   rebuild `sll*` product nor the release-less noise. Precise scoping is done per-row below.
@@ -1236,15 +1286,27 @@ def _match_purl(conn, purl, version, release, curations, trace=None):
             return cur.fetchall()
 
     rows, row_pkg = _fetch(primary), primary
-    if not rows and source_pkg and source_pkg != primary:
+    if not rows and source_pkg and source_pkg != primary and eco != "nuget":
         rows, row_pkg = _fetch(source_pkg), source_pkg   # source fallback (deb; or an rpm binary OVAL didn't test)
     if trace is not None:
         pkg_match = "package" if binary is None else ("binary" if row_pkg == primary else "source")
 
-        def note(cid, rid, src, rel_row, status, fixed, outcome, curated=False):
+        def note(row, ctx, outcome, curated):
+            cid, src, rel_row, intro, fixed, last, scheme, status = row[:8]
             if cid in trace:
-                rec = {"affected_id": rid, "source": src, "package": row_pkg, "package_match": pkg_match,
-                       "release": rel_row, "status": status, "fixed": fixed, "outcome": outcome}
+                rec = {"affected_id": row[10], "source": src, "package": row_pkg, "package_match": pkg_match,
+                       "release": rel_row, "status": ctx["status"] if ctx is not None else status,
+                       "fixed": ctx["fixed"] if ctx is not None else fixed, "outcome": outcome}
+                if nuget_proof and src == "microsoft":
+                    data = row[11] or {}
+                    rec.update(introduced=ctx["introduced"] if ctx is not None else intro,
+                               last_affected=ctx["last_affected"] if ctx is not None else last,
+                               vendor_range={"introduced": intro, "fixed": fixed, "last_affected": last},
+                               version_scheme=scheme, source_data=row[11])
+                    # Corroborate the original vendor row, not the local override.
+                    if outcome != "suppressed" and (not intro or intro != data.get("affected_from")
+                            or not data.get("range_reference") or (data.get("package") or "").lower() != row_pkg):
+                        rec["outcome"] = "unverified_range"
                 if curated:
                     rec["curated"] = True
                 trace[cid].append(rec)
@@ -1283,7 +1345,11 @@ def _match_purl(conn, purl, version, release, curations, trace=None):
     findings = {}
 
     def in_host_scope(r):
-        """The host-line guards: a row outside the host's line is neither a finding nor evidence."""
+        """A row outside the host's line is neither a finding nor evidence."""
+        if eco == "nuget" and r[1] == "microsoft":
+            # Microsoft's .NET package ranges describe only the named release stream.
+            if r[3] and version.split(".")[:2] != r[3].split(".")[:2]:
+                return False
         fixed, mstream = r[4], r[9]                               # r[2]=release, r[4]=fixed, r[9]=module_stream
         if (rv := _variant(fixed)) is not None and rv != host_var:
             return False                 # foreign parallel line (fips/ksplice) — never the host's
@@ -1327,36 +1393,34 @@ def _match_purl(conn, purl, version, release, curations, trace=None):
     for r in rows:
         if not in_host_scope(r):
             continue
-        cid, src, rel_row, intro, fixed, last, scheme, status, sraw, mstream, rid = r
+        cid, src, rel_row, intro, fixed, last, scheme, status, sraw = r[:9]
         ctx = curated_ctx(r)
         curated = ctx is None or (ctx["status"], ctx["fixed"], ctx["introduced"],
                                   ctx["last_affected"]) != (status, fixed, intro, last)
         if sraw in _SKIP_RAW:            # deprioritised vendor fix-state (Red Hat "Fix deferred")
-            note(cid, rid, src, rel_row, status, fixed, "suppressed" if ctx is None else "wont_fix", curated)
+            note(r, ctx, "suppressed" if ctx is None else "wont_fix", curated)
             continue
         if suse and status == "affected" and fixed is None and cid in suse_patched:
-            note(cid, rid, src, rel_row, status, fixed,
-                 "suppressed" if ctx is None else
+            note(r, ctx, "suppressed" if ctx is None else
                  "superseded" if cid in proven_patched else "unproven_override", curated)
             continue                     # base "known_affected" but host meets an LTSS/SAP fix
         if ctx is None:
-            note(cid, rid, src, rel_row, status, fixed, "suppressed", curated)
+            note(r, ctx, "suppressed", curated)
             continue                                              # suppressed by a curation rule
         if ctx["status"] == "affected" and ctx["fixed"] is None and cid in not_affected:
-            note(cid, rid, src, rel_row, ctx["status"], None,
-                 "vex_not_affected" if cid in proven_na else "unproven_override", curated)
+            note(r, ctx, "vex_not_affected" if cid in proven_na else "unproven_override", curated)
             continue                     # VEX not_affected overrides the co-rebuild "affected"
         vulnerable = is_vulnerable(scheme, version, ctx["introduced"], ctx["fixed"], ctx["last_affected"],
                                    ctx["status"])
         if vulnerable:
             findings.setdefault(cid, []).append((src, ctx["status"], ctx["fixed"], None, scheme))
-            note(cid, rid, src, rel_row, ctx["status"], ctx["fixed"], "affected", curated)
+            note(r, ctx, "affected", curated)
         elif trace is not None:
             outcome = "uncomparable" if vulnerable is None else _not_vulnerable_outcome(
                 scheme, version, ctx["introduced"], ctx["fixed"], ctx["status"])
             if outcome == "not_affected" and suse and not _suse_same_sp(rel_row, host_sp):
                 outcome = "foreign_lane"
-            note(cid, rid, src, rel_row, ctx["status"], ctx["fixed"], outcome, curated)
+            note(r, ctx, outcome, curated)
     return findings
 
 

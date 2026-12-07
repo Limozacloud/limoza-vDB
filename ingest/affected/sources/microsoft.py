@@ -23,6 +23,7 @@ from psycopg2.extras import Json
 
 from ingest.affected import COLS, cpe_norm, row
 from ingest.affected import status as st
+from ingest.affected.sources import dotnet_brotli
 from ingest.core.cveid import normalize
 
 _CVE_I, _CPE_I, _INTRO_I, _FIXED_I, _KB_I = (
@@ -37,6 +38,10 @@ _DOTNET_PRODUCTS = {".net", ".net_framework", "dotnet_framework"}
 _OFFICE = ("office", "excel", "word", "outlook", "powerpoint", "onenote", "visio",
            "project", "access", "publisher", "skype", "365")
 _BUILD = re.compile(r"^\d+(\.\d+)+$")
+
+# CVRF supplies a FixedBuild but not an introduced version. These lower bounds are
+# explicit in Microsoft's runtime advisory, not inferred from the build's major/minor.
+_BROTLI_RUNTIME_RANGES = {"8.0.33": "8.0.0", "9.0.22": "9.0.0", "10.0.14": "10.0.0"}
 
 # Rolling products: no parallel supported versions and no back-ports — MSRC gives only the
 # FixedBuild ("update to X or later"), so the whole history below the fix is affected and the
@@ -101,6 +106,7 @@ def _product_cpes(doc: dict) -> dict:
         pid, raw, name = p.get("ProductID"), p.get("CPE"), p.get("Value") or ""
         if not pid or "mariner" in name.lower():        # MS Linux → own distro, not a CPE
             continue
+        runtime = cpe_norm.msrc_runtime(raw, name)
         key, source_version = cpe_norm.canonical(raw) if raw else (None, None)
         # A raw MSRC CPE can be syntactically valid but use a product spelling absent
         # from NVD (notably versioned SQL driver names). Its descriptive product name
@@ -108,6 +114,8 @@ def _product_cpes(doc: dict) -> dict:
         # its result against the same NVD dictionary.
         if not key:
             key = cpe_norm.from_name(name)
+        if not key and runtime:
+            key, _ = cpe_norm.canonical("cpe:2.3:a:microsoft:.net_framework:*:*:*:*:*:*:*:*")
         if key:
             out[pid] = {
                 "cpe": key,
@@ -115,6 +123,7 @@ def _product_cpes(doc: dict) -> dict:
                 "product_name": name,
                 "raw_cpe": raw,
                 "source_version": source_version,
+                "runtime": runtime,
             }
     return out
 
@@ -192,15 +201,20 @@ def _doc_rows(doc: dict):
                 if not product:
                     continue
                 cpe = product["cpe"]
-                fb = _norm_build(fb_raw, cpe.split(":")[4])
-                if fb is None:           # URL (C2R auto-update) / non-build → not matchable, drop
-                    continue
                 # Product IDs can share a CPE/build while differing by architecture,
                 # installation type, or servicing applicability. Keep those variants.
+                preview = (cid == dotnet_brotli.CVE and product["runtime"] and product["runtime"][0] == "11.0"
+                           and fb_raw in ("11.0.100-rc.3.26522.148", dotnet_brotli.FIX))
+                fb = dotnet_brotli.FIX if preview else _norm_build(fb_raw, cpe.split(":")[4])
+                if fb is None:
+                    continue
                 key = (cpe, fb, product["product_id"])
                 if key in seen:
                     continue
                 seen.add(key)
+                if preview:
+                    yield from dotnet_brotli.runtime_rows(product, r, _source_data(product, r).adapted, kb)
+                    continue
                 # scope to this build lineage so a different scheme under the same product
                 # can't cross-match (e.g. Office-for-Mac 16.55.x vs Windows-Office 16.0.x: a
                 # 16.0 host is below the 16.55 `introduced` and is skipped). Releases are keyed
@@ -215,11 +229,16 @@ def _doc_rows(doc: dict):
                 else:
                     n = 1 if ("odbc_driver" in prod or "ole_db_driver" in prod) else 2
                     intro = ".".join(fb.split(".")[:n])
+                data = _source_data(product, r)
+                if (cid == dotnet_brotli.CVE and fb in _BROTLI_RUNTIME_RANGES
+                        and product["runtime"] and product["runtime"][0] == intro):
+                    data.adapted.update(affected_from=_BROTLI_RUNTIME_RANGES[fb],
+                                        range_reference=dotnet_brotli.REFERENCE)
                 yield row(cve_id=cid, coord="cpe", cpe23=cpe, package=cpe.split(":")[4],
                           introduced=intro, fixed=fb, fix_kb=kb, version_scheme="generic",
                           status=st.FIXED, status_raw=sub,
                           source=SOURCE, status_source="own", origin=ORIGIN,
-                          source_data=_source_data(product, r))
+                          source_data=data)
 
 
 def _derive_sql_tracks(rows: list) -> list:
@@ -321,3 +340,4 @@ def extract(conn, dirs):
     rows.extend(_derive_sql_tracks(rows))     # add SQL GDR/CU sibling builds MSRC left out
     rows = _collapse_cumulative(rows)         # Edge/VS Code: keep only the latest fix per line
     yield from rows
+    yield from dotnet_brotli.nuget_rows()
