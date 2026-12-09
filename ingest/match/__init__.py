@@ -1017,6 +1017,10 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
         # .NET 5+ without its family in the CPE `other` field (binary scan): derive it from the
         # version like glance's registry reader does (10.0.5 → 10.0.0).
         component_metadata.setdefault("dotnet_framework_product", version.split(".")[0] + ".0.0")
+    if pkg == ".net_framework" and re.match(r"4\.8\.\d+", version) and int(version.split(".")[2]) >= 9000:
+        # the CLR of .NET Framework 4.8.1 is 4.8.9xxx (4.8 stays 4.8.3xxx-4.8.4xxx): a scanner that stamps the generic 4.8 on it
+        # must still meet the 4.8.1 rows, which MSRC publishes as a package of their own
+        component_metadata["dotnet_framework_product"] = "4.8.1"
     is_office = bool(_OFFICE_PRODUCT.fullmatch(pkg))
     office_train = _office_train(version) if is_office else None
     if pkg.startswith("windows_") and not host.get("windows_product"):

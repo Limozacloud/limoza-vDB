@@ -445,3 +445,14 @@ def test_dotnet_framework_package_covers_every_line_it_names(monkeypatch):
     assert vulnerable("2.0.50727.4927", "2.0")         # the 2.0 CLR of the 3.5 package, per-OS fixed build 2.0.50727.8990
     assert not vulnerable("2.0.50727.8990", "2.0")
     assert not vulnerable("4.8.4811.0", "4.8")         # 4.8 has its own package, this one does not name it
+
+
+def test_dotnet_framework_481_clr_meets_the_481_rows_even_when_stamped_4_8():
+    rows = [_row("CVE-2026-1", "4.8.9366.0", "Microsoft .NET Framework 3.5 AND 4.8.1 on Windows Server 2022", product=".net_framework", introduced="4.8",
+                 windows_product="windows_server_2022", dotnet_framework_product="4.8.1", dotnet_framework_lines=["3.5", "4.8.1", "2.0", "3.0"])]
+    cpe = "cpe:2.3:a:microsoft:.net_framework:*:*:*:*:server:windows_server_2022:x64:4.8"
+    assert "CVE-2026-1" in match_cpe(_RowsConnection(rows), cpe, "4.8.9363.0", curations={})
+    assert "CVE-2026-1" not in match_cpe(_RowsConnection(rows), cpe, "4.8.9366.0", curations={})
+    stamped = {"dotnet_framework_product": "4.8"}                      # what a scanner puts into the CPE `other` field
+    assert "CVE-2026-1" in match_cpe(_RowsConnection(rows), cpe, "4.8.9363.0", curations={}, component_metadata=stamped)
+    assert "CVE-2026-1" not in match_cpe(_RowsConnection(rows), cpe, "4.8.4811.0", curations={}, component_metadata=stamped)   # 4.8 is not this package
