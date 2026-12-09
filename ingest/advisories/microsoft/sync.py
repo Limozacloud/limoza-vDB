@@ -9,6 +9,7 @@ from pathlib import Path
 
 _BASE    = "https://api.msrc.microsoft.com/cvrf/v3.0"
 _HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; limoza-ingest/1.0)", "Accept": "application/json"}
+_DOTNET_INDEX = "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/releases-index.json"
 
 
 def _get(url, timeout):
@@ -36,4 +37,29 @@ def run(dirs: dict):
         except Exception as e:
             print(f"  {rel}: skip ({e})")
     print(f"  microsoft: {len(releases)} releases · {fetched} fetched")
+    _sync_dotnet(dest / "dotnet")
     return fetched
+
+
+def _sync_dotnet(dest: Path):
+    """Refresh .NET 5+ SDK/runtime metadata; retain prior files on fetch failure."""
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        channels = json.loads(_get(_DOTNET_INDEX, 60)).get("releases-index") or []
+    except Exception as error:
+        print(f"  dotnet release metadata: skip ({error})")
+        return
+    for channel in channels:
+        version, url = str(channel.get("channel-version") or ""), channel.get("releases.json")
+        if not url or not version.split(".")[0].isdigit() or int(version.split(".")[0]) < 5:
+            continue
+        try:
+            payload = _get(url, 180)
+            # Do not replace good metadata with an error page or truncated JSON.
+            if not isinstance(json.loads(payload).get("releases"), list):
+                raise ValueError("Invalid .NET releases metadata")
+            temporary = dest / f"{version}.json.saving"
+            temporary.write_bytes(payload)
+            temporary.replace(dest / f"{version}.json")
+        except Exception as error:
+            print(f"  dotnet {version}: skip ({error})")
