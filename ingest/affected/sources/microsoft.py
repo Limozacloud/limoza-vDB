@@ -254,7 +254,8 @@ def _doc_rows(doc: dict):
                         # a 4.x build of a package that names several lines ("4.6.2/4.7/4.7.1/4.7.2") covers all of them: the range starts at the lowest
                         four = [l for l in _framework_lines(product["product_name"]) if l.startswith("4.")]
                         if prod in _DOTNET_PRODUCTS and fb.startswith("4.") and four:
-                            intro = min((".".join(l.split(".")[:2]) for l in four), key=_build_key)
+                            # 4.8.1 is a package of its own (CLR 4.8.9xxx) next to 4.8 (4.8.4xxx): its own range, or a 4.8.1 build would meet the lower 4.8 fix
+                            intro = min(("4.8.1" if l.startswith("4.8.") else ".".join(l.split(".")[:2]) for l in four), key=_build_key)
                     yield row(cve_id=cid, coord="cpe", cpe23=cpe, package=cpe.split(":")[4],
                               introduced=intro, fixed=fb, fix_kb=kb, version_scheme="generic",
                               status=st.FIXED, status_raw=sub,

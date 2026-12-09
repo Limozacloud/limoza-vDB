@@ -84,7 +84,7 @@ def test_microsoft_rows_preserve_dotnet_platform_and_compound_fix(monkeypatch):
     # the 3.5 package lists one build per CLR: 2.0, 3.0 and 4.8 each become an affected range
     assert [row[COLS.index("fix_kb")] for row in rows] == ["KB5120705"] * 3 + ["KB5120711"]
     assert [(row[COLS.index("introduced")], row[COLS.index("fixed")]) for row in rows] == [
-        ("2.0", "2.0.50727.9183"), ("3.0", "3.0.30729.9169"), ("4.8", "4.8.4805.0"), ("4.8", "4.8.9344.0")]
+        ("2.0", "2.0.50727.9183"), ("3.0", "3.0.30729.9169"), ("4.8", "4.8.4805.0"), ("4.8.1", "4.8.9344.0")]
     assert rows[2][COLS.index("cpe23")].split(":")[4] == ".net_framework"
     assert _source_data(rows[2])["dotnet_framework_product"] == "4.8"
     assert _source_data(rows[2])["dotnet_framework_lines"] == ["3.5", "4.8", "2.0", "3.0"]
