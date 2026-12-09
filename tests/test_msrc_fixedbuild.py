@@ -2,7 +2,7 @@
 import json
 
 from ingest.affected.sources import microsoft
-from ingest.affected.sources.microsoft import _load_dotnet_sdk_runtime, _norm_build
+from ingest.affected.sources.microsoft import _framework_lines, _load_dotnet_sdk_runtime, _norm_build, _norm_builds
 
 
 def test_dotnet_build_list_is_split_on_every_msrc_separator():
@@ -50,3 +50,16 @@ def test_dotnet_sdk_map_reads_every_sdk_of_a_release(tmp_path, monkeypatch):
     _load_dotnet_sdk_runtime(tmp_path)
     assert microsoft._DOTNET_SDK_RUNTIME == {"8.0.427": "8.0.33", "8.0.321": "8.0.33",
                                              "8.0.124": "8.0.33"}
+
+
+def test_dotnet_framework_builds_keep_every_clr():
+    assert _norm_builds("2.0.50727.8990 AND 4.7.4152.0", ".net_framework") == ["2.0.50727.8990", "4.7.4152.0"]
+    assert _norm_builds("2.0.50727.9073 & 3.0.30729.9070 & 4.8.4811.0", ".net_framework") == ["2.0.50727.9073", "3.0.30729.9070", "4.8.4811.0"]
+    assert _norm_builds("4.8.4813.0", ".net_framework") == ["4.8.4813.0"]
+    assert _norm_builds("1.0.43421.0 & 1.0.43422.0", "hevc_video_extensions") == []
+
+
+def test_framework_lines_of_a_product_name():
+    assert _framework_lines("Microsoft .NET Framework 3.5 AND 4.6.2/4.7/4.7.1/4.7.2 on Windows Server 2016") == ["3.5", "4.6.2", "4.7", "4.7.1", "4.7.2", "2.0", "3.0"]
+    assert _framework_lines("Microsoft .NET Framework 4.8 on Windows Server 2016") == ["4.8"]
+    assert _framework_lines(".NET 8.0 installed on Windows") == []

@@ -81,14 +81,17 @@ def test_microsoft_rows_preserve_dotnet_platform_and_compound_fix(monkeypatch):
 
     rows = list(_doc_rows(doc))
 
-    assert [row[COLS.index("fix_kb")] for row in rows] == ["KB5120705", "KB5120711"]
-    assert rows[0][COLS.index("cpe23")].split(":")[4] == ".net_framework"
-    assert rows[0][COLS.index("fixed")] == "4.8.4805.0"
-    assert _source_data(rows[0])["dotnet_framework_product"] == "4.8"
-    assert _source_data(rows[0])["windows_product"] == "windows_server_2022"
-    assert _source_data(rows[1])["dotnet_framework_product"] == "4.8.1"
-    assert _source_data(rows[1])["windows_product"] == "windows_11_26h1"
-    assert _source_data(rows[1])["architecture"] == "x64"
+    # the 3.5 package lists one build per CLR: 2.0, 3.0 and 4.8 each become an affected range
+    assert [row[COLS.index("fix_kb")] for row in rows] == ["KB5120705"] * 3 + ["KB5120711"]
+    assert [(row[COLS.index("introduced")], row[COLS.index("fixed")]) for row in rows] == [
+        ("2.0", "2.0.50727.9183"), ("3.0", "3.0.30729.9169"), ("4.8", "4.8.4805.0"), ("4.8", "4.8.9344.0")]
+    assert rows[2][COLS.index("cpe23")].split(":")[4] == ".net_framework"
+    assert _source_data(rows[2])["dotnet_framework_product"] == "4.8"
+    assert _source_data(rows[2])["dotnet_framework_lines"] == ["3.5", "4.8", "2.0", "3.0"]
+    assert _source_data(rows[2])["windows_product"] == "windows_server_2022"
+    assert _source_data(rows[3])["dotnet_framework_product"] == "4.8.1"
+    assert _source_data(rows[3])["windows_product"] == "windows_11_26h1"
+    assert _source_data(rows[3])["architecture"] == "x64"
 
 
 def test_microsoft_rows_preserve_explicit_hotpatch_channel(monkeypatch):
@@ -414,3 +417,31 @@ def test_oracle_java_reads_every_row_of_the_product():
     conn = _RecordingConnection([])
     match_cpe(conn, "cpe:2.3:a:oracle:jre:1.8.0:update_231:*:*:*:*:*:*", "1.8.0", curations={})
     assert conn.seen[0][0] == ["jre", "java_se"]
+
+
+def test_dotnet_framework_package_covers_every_line_it_names(monkeypatch):
+    monkeypatch.setattr(cpe_norm, "_VP", {("microsoft", ".net_framework"), ("microsoft", "windows_server_2016")})
+    monkeypatch.setattr(cpe_norm, "_VPU", set())
+    doc = {
+        "ProductTree": {"FullProductName": [
+            {"ProductID": "p2016", "Value": "Microsoft .NET Framework 3.5 AND 4.6.2/4.7/4.7.1/4.7.2 on Windows Server 2016",
+             "CPE": "cpe:2.3:a:microsoft:.net_framework:3.5:*:*:*:*:*:*:*"}]},
+        "Vulnerability": [{"CVE": "CVE-2026-142748", "Remediations": [
+            {"FixedBuild": "2.0.50727.8990 AND 4.7.4152.0", "Description": {"Value": "5134786"},
+             "SubType": "Security Update", "ProductID": ["p2016"]}]}],
+    }
+    rows = [(r[COLS.index("cve_id")], r[COLS.index("source")], r[COLS.index("introduced")], r[COLS.index("fixed")], r[COLS.index("last_affected")],
+             r[COLS.index("version_scheme")], r[COLS.index("status")], r[COLS.index("fix_kb")], r[COLS.index("package")], _source_data(r))
+            for r in _doc_rows(doc)]
+    conn = _RowsConnection(rows)
+
+    def vulnerable(version, line):
+        cpe = "cpe:2.3:a:microsoft:.net_framework:*:*:*:*:server:windows_server_2016:x64:" + line
+        return "CVE-2026-142748" in match_cpe(conn, cpe, version, curations={})
+
+    assert vulnerable("4.7.4150.0", "4.7")             # a 4.7 build below the 4.7 fix
+    assert not vulnerable("4.7.4152.0", "4.7")         # at the fix
+    assert vulnerable("4.6.1586.0", "4.6")             # 4.6.x is named by the package
+    assert vulnerable("2.0.50727.4927", "2.0")         # the 2.0 CLR of the 3.5 package, per-OS fixed build 2.0.50727.8990
+    assert not vulnerable("2.0.50727.8990", "2.0")
+    assert not vulnerable("4.8.4811.0", "4.8")         # 4.8 has its own package, this one does not name it

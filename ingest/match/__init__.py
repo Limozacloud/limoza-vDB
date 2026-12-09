@@ -558,6 +558,20 @@ def _update_spelling_variant(key):
     return None
 
 
+def _framework_covers(required, lines, host):
+    """Does a .NET Framework row (family `required`, covering `lines`) apply to a component stamped with the family `host`?
+
+    An MSRC package often covers several lines ("3.5 AND 4.6.2/4.7/4.7.1/4.7.2"; the 2.0 and 3.0 CLRs ship inside the 3.5 package). A
+    scanner stamps the family of the installed line (4.7, 3.5.1, 2.0). Rows without a stored line list keep the exact comparison."""
+    host, required = str(host), str(required)
+    if not lines:
+        return host == required
+    if any(host == line or host.startswith(line + ".") for line in lines):
+        return True
+    # the generic tail of a line family (4.6, 4.7) stands for the point releases the package names (4.6.2, 4.7.1, 4.7.2); 4.8 is a product of its own
+    return host.count(".") == 1 and host != "4.8" and any(line.startswith(host + ".") for line in lines)
+
+
 def _microsoft_applicability(source_data, host=None, component_metadata=None):
     """Return applicability evidence for one MSRC product row."""
     if not isinstance(source_data, dict):
@@ -588,7 +602,7 @@ def _microsoft_applicability(source_data, host=None, component_metadata=None):
     if required_framework:
         if not host_framework or host_framework == "unknown":
             unresolved.append("dotnet_framework_product")
-        elif str(required_framework) != str(host_framework):
+        elif not _framework_covers(required_framework, source_data.get("dotnet_framework_lines"), host_framework):
             return {"state": "incompatible", "source_data": source_data}
 
     required_arch = source_data.get("architecture")
