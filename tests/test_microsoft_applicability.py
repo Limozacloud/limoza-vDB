@@ -488,3 +488,5 @@ def test_one_package_with_a_4_8_and_a_4_8_1_build_keeps_the_two_clr_lines_apart(
     assert vulnerable("4.8.9110.5", "4.8.1")
     assert not vulnerable("4.8.9334.0", "4.8.1")
     assert not vulnerable("4.8.9366.0", "4.8.1")
+    assert [c for c in match_cpe(conn, "cpe:2.3:a:microsoft:.net_framework:*:*:*:*:server:windows_server_2022:x64:4.8.1", "4.8.9333.0", curations={})["CVE-2026-32177"]][0][3] == "KB5087059"   # the KB of the 4.8.1 package, not of the 4.8 package
+    assert [c for c in match_cpe(conn, "cpe:2.3:a:microsoft:.net_framework:*:*:*:*:server:windows_server_2022:x64:4.8", "4.8.4801.0", curations={})["CVE-2026-32177"]][0][3] == "KB5087068"

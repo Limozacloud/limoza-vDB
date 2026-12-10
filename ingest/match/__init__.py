@@ -566,7 +566,8 @@ def _framework_covers(required, lines, host):
     host, required = str(host), str(required)
     if not lines:
         return host == required
-    if any(host == line or host.startswith(line + ".") for line in lines):
+    # 4.8.1 is a product of its own next to 4.8: the 4.8 package does not cover a host stamped 4.8.1, it has its own package (and its own KB)
+    if any(host == line or (host.startswith(line + ".") and not (line == "4.8" and host.startswith("4.8.1"))) for line in lines):
         return True
     # the generic tail of a line family (4.6, 4.7) stands for the point releases the package names (4.6.2, 4.7.1, 4.7.2); 4.8 is a product of its own
     return host.count(".") == 1 and host != "4.8" and any(line.startswith(host + ".") for line in lines)
