@@ -1,7 +1,6 @@
 """The matcher — hold a scanned component against the affected table.
 
-Shared core behind both the CLI (`vdb match`), the future /match HTTP endpoint, and
-the MCP `check_vulnerable` tool. Version comparison uses `univers` (per-ecosystem
+Shared core behind both the CLI (`vdb match`) and the /match HTTP endpoint. Version comparison uses `univers` (per-ecosystem
 version classes); the canonical status decides the verdict.
 
 A component is a purl (glance's output) with a version, optionally a release:

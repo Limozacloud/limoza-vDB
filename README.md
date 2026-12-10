@@ -2,8 +2,8 @@
 
 A CVE-centric vulnerability aggregation system. limoza-vDB syncs CVE and advisory data
 from 20+ upstream sources, stores each source's contribution **side by side** in
-PostgreSQL keyed by CVE id, and exposes everything through a read-only GraphQL API, a
-REST match API, and an MCP server for LLM clients.
+PostgreSQL keyed by CVE id, and exposes everything through a read-only GraphQL API and a
+REST match API.
 
 The **CVE id is the only join key** — there is no synthetic identifier and no single
 merged record per vulnerability. A thin `cve` spine registers every CVE id; each source
@@ -36,13 +36,12 @@ dictionary so a stored row and a scanned component land on the same key.
 - **Hasura** — read-only GraphQL over the schema.
 - **`vdb` ingest CLI** (`ingest/`) — sync, ingest, affected derivation, matching.
 - **REST API** (`ingest/api.py`) — `POST /match` (bulk scan) + `POST /lve` + `POST/GET /curation`.
-- **MCP server** (`mcp-server/`) — vulnerability data as MCP tools for any LLM client.
 
 ## Quickstart
 
 ```bash
 # set POSTGRES_* / HASURA_* secrets in .env
-docker compose up -d          # postgres + hasura + ingest + api + mcp
+docker compose up -d          # postgres + hasura + ingest + api + watcher
 docker compose exec ingest vdb schema     # apply schema.sql
 
 # pull + ingest sources, then derive the affected layer
@@ -59,7 +58,7 @@ published images (`docker-compose.prod.yml`, `ghcr.io/limozacloud/limoza-vdb*`).
 vdb match pkg:deb/debian/curl@7.74.0-1.3+deb11u16?distro=debian-11
 vdb match 'cpe:2.3:a:openssl:openssl:1.1.1w:*:*:*:*:*:*:*'
 
-# mint a read-only token for the GraphQL / REST / MCP APIs
+# mint a read-only token for the GraphQL / REST APIs
 vdb create-token --ttl 90
 ```
 
@@ -67,8 +66,6 @@ vdb create-token --ttl 90
   [docs/graphql-example-queries.md](docs/graphql-example-queries.md).
 - **REST `/match`:** bulk-scan a host's components (purl/cpe + version) → per-component
   `vulnerable`/`compliant` + CVEs.
-- **MCP tools** (read-only): `get_cve_detail`, `check_vulnerable`, `match_bulk`,
-  `explain_status` — see [docs/running/mcp.md](docs/running/mcp.md).
 
 ## Documentation
 
@@ -78,8 +75,7 @@ Full docs (MkDocs site, also under `docs/`):
 - [Data sources](docs/datasources/index.md) — per-source feeds, field mappings, schema coverage
 - [Advisory tiers (L1–L3)](docs/advisory-tiers.md) · [Affected versions (L4)](docs/affected-versions.md)
 - [Running: Docker](docs/running/docker.md) · [CLI](docs/running/cli.md) ·
-  [GraphQL](docs/running/graphql.md) · [REST API](docs/running/rest-api.md) ·
-  [MCP](docs/running/mcp.md)
+  [GraphQL](docs/running/graphql.md) · [REST API](docs/running/rest-api.md)
 
 ## License
 

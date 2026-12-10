@@ -95,7 +95,7 @@ docker compose exec ingest vdb match pkg:deb/ubuntu/curl 7.81.0-1 jammy
 docker compose exec ingest vdb match 'cpe:2.3:o:microsoft:windows_server_2012:6.3.9600.20000:r2:*:*:*:*:*:*'
 ```
 
-This is the same engine behind the MCP [`check_vulnerable`](mcp.md#tools) tool. See
+This is the same engine behind [`POST /match`](rest-api.md). See
 [Affected versions → the matcher](../affected-versions.md#the-matcher).
 
 For a SQL Server CPE, `vdb match` also uses the version embedded in the CPE when selecting a
