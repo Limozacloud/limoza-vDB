@@ -118,6 +118,18 @@ services:
       - "traefik.http.routers.vdb-api.tls.certresolver=myresolver"
       - "traefik.http.services.vdb-api.loadbalancer.server.port=8770"
 
+  watcher:
+    container_name: limoza-vdb-watcher
+    image: ghcr.io/limozacloud/limoza-vdb:latest
+    env_file: .env
+    environment:
+      PYTHONUNBUFFERED: "1"
+      POSTGRES_DSN: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    command: watch --loop
+    depends_on:
+      - postgres
+    restart: unless-stopped
+
   ofelia:
     container_name: limoza-vdb-ofelia
     image: mcuadros/ofelia:latest

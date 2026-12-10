@@ -233,6 +233,21 @@ List all curation rules.
 via `insert_lve_one` / `insert_curation_one` with the same role — the REST endpoints and the
 GraphQL mutations are two front doors to the same gated inserts.
 
+### `GET /watch` — any valid token
+New CVEs worth a look, collected by the `watcher` service (`vdb watch --loop`, hourly). It reads the hourly delta releases of CVE.org on its own,
+so it does not depend on the daily ingest, and keeps CVEs with a CVSS base score of at least 9.0 or on the CISA KEV list; software that does not
+run on a server operating system is left out. A CVE without a score is `pending` until one arrives (14 days at most).
+
+`GET /watch` returns everything open; `GET /watch?since=<ISO time>` only what changed since then, including `skipped` ones (drop them).
+Pass the `as_of` of the answer as the next `since`.
+```json
+{ "as_of": "2026-12-10T14:00:00+00:00", "last_run": "2026-12-10T13:41:07+00:00",
+  "cves": [ { "cve_id": "CVE-2026-1000", "title": "…", "description": "…", "score": 9.8, "kev": false, "rule": "CVSS >= 9",
+              "status": "candidate", "published": "…", "first_seen": "…", "updated_at": "…", "in_vdb": false } ] }
+```
+Settings of the watcher (environment): `WATCH_CRITICAL_CVSS`, `WATCH_MAX_AGE_DAYS` (7), `WATCH_LOOKBACK_HOURS` (96), `WATCH_PENDING_DAYS` (14),
+`WATCH_INTERVAL_MINUTES` (60).
+
 ## Run it
 The `api` service ships in both compose files (`vdb api`; port 8770, behind Traefik in
 production at `vdb-api.limoza.cloud`):

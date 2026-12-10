@@ -100,6 +100,19 @@ services:
       - postgres
     restart: unless-stopped
 
+  watcher:
+    container_name: limoza-vdb-watcher
+    build: .
+    image: limoza-vdb-ingest
+    env_file: .env
+    environment:
+      PYTHONUNBUFFERED: "1"
+      POSTGRES_DSN: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    command: watch --loop
+    depends_on:
+      - postgres
+    restart: unless-stopped
+
   ofelia:
     container_name: limoza-vdb-ofelia
     image: mcuadros/ofelia:latest
