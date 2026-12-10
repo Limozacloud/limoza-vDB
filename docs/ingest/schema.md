@@ -211,7 +211,7 @@ The version-precise layer derived by the `vdb affected` pass — one row per
 
 Tracked in Hasura (related from `cve`); the
 [matcher](../affected-versions.md#the-matcher) version-compares a scanned component
-against it (`vdb match`, MCP `check_vulnerable`).
+against it (`vdb match`, `POST /match`).
 
 ### `lve`
 

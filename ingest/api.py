@@ -1,10 +1,11 @@
 """Plain REST API — bulk match + LVE create, no LLM, zero per-call cost.
 
-Runs the same matcher core as `vdb match` / the MCP tools, but as a direct HTTP service
+Runs the same matcher core as `vdb match`, but as a direct HTTP service
 for batch callers (a scanner / Windmill posting tens of thousands of components at once).
 No model is involved, so there is no token cost — just a DB lookup.
 
     GET  /healthz
+    GET  /watch[?since=ISO]  (any valid token) → new CVEs worth a look, as the watcher service (`vdb watch`) collected them.
     POST /match   (any valid token)   { "components": [ {purl|cpe, version, release?,
                                          repository_version?, servicing_track?}, … ] }
                                        → per component {status, cves} + summary. Deduped.
@@ -29,6 +30,7 @@ import re
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from ingest import watch
 from ingest.component_alias import temporary_cpe_alias
 from ingest.core.db import get_conn
 from ingest.match import (_sharepoint_product_line, cpe_qualifiers, is_third_party_build,
@@ -357,6 +359,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/healthz":
             self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+        elif self.path == "/watch" or self.path.startswith("/watch?"):
+            payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+            if _SECRET and not payload:
+                return self._json(401, {"error": "unauthorized"})
+            from urllib.parse import parse_qs, urlparse
+            since = parse_qs(urlparse(self.path).query).get("since", [None])[0]
+            try:
+                out = watch.feed(since.replace(" ", "+") if since else None)
+            except ValueError:
+                return self._json(400, {"error": "since must be an ISO time"})
+            self._json(200, out)
         elif self.path == "/curation":
             payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
             if _SECRET and not payload:
@@ -413,6 +426,7 @@ def main() -> int:
         print("WARNING: HASURA_JWT_SECRET not set — REST API is UNAUTHENTICATED", flush=True)
     print(f"limoza-vDB REST API on :{port}  "
           f"(POST /match · POST /lve · POST/GET /curation · GET /healthz)", flush=True)
+    watch.ensure_tables()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
     return 0
 

@@ -4,6 +4,7 @@
   python -m ingest.run sync   [target...]      download source data (default: all)
   python -m ingest.run ingest [target...]      write downloaded data into the DB
   python -m ingest.run daily                   full pipeline: schema → sync → ingest → affected → hasura-init
+  python -m ingest.run watch  [--loop]        collect new CVEs worth a look (GET /watch)
   python -m ingest.run api                     serve the REST API (POST /match · POST /lve · /healthz)
 
 A target is a source key (epss, kev, …, exploitdb, …) or a group (exploits).
@@ -97,6 +98,10 @@ def main(argv: list[str]) -> int:
 
     if cmd == "daily":
         return _daily()
+
+    if cmd == "watch":
+        from ingest.watch import main as watch_main
+        return watch_main(argv[1:])
 
     if cmd == "api":
         from ingest.api import main as api_main

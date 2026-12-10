@@ -73,27 +73,6 @@ services:
       - "traefik.http.routers.vdb.tls.certresolver=myresolver"
       - "traefik.http.services.vdb.loadbalancer.server.port=8080"
 
-  mcp:
-    container_name: limoza-vdb-mcp
-    image: ghcr.io/limozacloud/limoza-vdb-mcp:latest
-    env_file: .env
-    environment:
-      GRAPHQL_URL:       http://hasura:8080/v1/graphql
-      API_URL:           http://api:8770
-      HASURA_JWT_SECRET: ${HASURA_JWT_SECRET}
-    depends_on:
-      - hasura
-      - api
-    restart: unless-stopped
-    networks: [default, traefik]
-    labels:
-      - "traefik.enable=true"
-      - "traefik.docker.network=traefik"
-      - "traefik.http.routers.vdb-mcp.rule=Host(`vdb-mcp.limoza.cloud`)"
-      - "traefik.http.routers.vdb-mcp.entrypoints=websecure"
-      - "traefik.http.routers.vdb-mcp.tls.certresolver=myresolver"
-      - "traefik.http.services.vdb-mcp.loadbalancer.server.port=8765"
-
   api:
     container_name: limoza-vdb-api
     image: ghcr.io/limozacloud/limoza-vdb:latest
@@ -117,6 +96,18 @@ services:
       - "traefik.http.routers.vdb-api.entrypoints=websecure"
       - "traefik.http.routers.vdb-api.tls.certresolver=myresolver"
       - "traefik.http.services.vdb-api.loadbalancer.server.port=8770"
+
+  watcher:
+    container_name: limoza-vdb-watcher
+    image: ghcr.io/limozacloud/limoza-vdb:latest
+    env_file: .env
+    environment:
+      PYTHONUNBUFFERED: "1"
+      POSTGRES_DSN: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    command: watch --loop
+    depends_on:
+      - postgres
+    restart: unless-stopped
 
   ofelia:
     container_name: limoza-vdb-ofelia
