@@ -659,3 +659,28 @@ CREATE TABLE IF NOT EXISTS match_job_chunk (
     PRIMARY KEY (job_id, chunk_no)
 );
 CREATE INDEX IF NOT EXISTS idx_match_job_chunk_queued ON match_job_chunk (job_id, chunk_no) WHERE status = 'queued';
+
+-- ── CVE watcher (ingest/watch.py, GET /watch) ───────────────────────────────
+CREATE TABLE IF NOT EXISTS watch_cve (
+    cve_id       TEXT PRIMARY KEY,
+    title        TEXT,
+    description  TEXT,
+    score        REAL,
+    kev          BOOLEAN NOT NULL DEFAULT false,
+    rule         TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('candidate','pending','skipped')),
+    published    TIMESTAMPTZ,
+    first_seen   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_watch_cve_updated ON watch_cve (updated_at);
+CREATE TABLE IF NOT EXISTS watch_release (
+    tag      TEXT PRIMARY KEY,
+    cves     INTEGER NOT NULL,
+    read_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS watch_state (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    last_run     TIMESTAMPTZ NOT NULL,
+    releases     INTEGER NOT NULL
+);

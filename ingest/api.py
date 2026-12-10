@@ -5,6 +5,7 @@ for batch callers (a scanner / Windmill posting tens of thousands of components 
 No model is involved, so there is no token cost — just a DB lookup.
 
     GET  /healthz
+    GET  /watch[?since=ISO]  (any valid token) → new CVEs worth a look, as the watcher service (`vdb watch`) collected them.
     POST /match   (any valid token)   { "components": [ {purl|cpe, version, release?,
                                          repository_version?, servicing_track?}, … ] }
                                        → per component {status, cves} + summary. Deduped.
@@ -32,7 +33,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from ingest import match_cache, match_jobs
+from ingest import match_cache, match_jobs, watch
 from ingest.component_map import mapped_identities
 from ingest.core.cveid import normalize
 from ingest.core.db import get_conn
@@ -440,6 +441,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/healthz":
             self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+        elif self.path == "/watch" or self.path.startswith("/watch?"):
+            payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+            if _SECRET and not payload:
+                return self._json(401, {"error": "unauthorized"})
+            from urllib.parse import parse_qs, urlparse
+            since = parse_qs(urlparse(self.path).query).get("since", [None])[0]
+            try:
+                out = watch.feed(since.replace(" ", "+") if since else None)
+            except ValueError:
+                return self._json(400, {"error": "since must be an ISO time"})
+            self._json(200, out)
         elif self.path == "/curation":
             payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
             if _SECRET and not payload:
@@ -564,6 +576,7 @@ def main() -> int:
           f"(POST /match · POST/GET/DELETE /match/jobs · POST /lve · POST /add-cve · POST/GET /curation · GET /healthz)", flush=True)
     match_jobs.ensure_tables()
     match_jobs.start_workers(_bulk_match_cached)
+    watch.ensure_tables()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
     return 0
 
