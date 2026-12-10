@@ -673,7 +673,7 @@ def _candidate(hit) -> dict:
 
 
 def _cpe_verdict(installed, rows, version_normalizer=None, preserve_fixes=False,
-                 servicing_track=None, met=None):
+                 servicing_track=None, met=None, met_line=None):
     """rows for one CVE: (src, introduced, fixed, last, scheme, status, KB, applicability).
 
     Group by ``introduced`` (= one affected range). Within a group the host counts as
@@ -690,7 +690,8 @@ def _cpe_verdict(installed, rows, version_normalizer=None, preserve_fixes=False,
     one CVE instead of just the smallest representative; SQL Server remediation needs
     this to keep GDR and CU tracks separate.
     Returns [(src, status, fixed, fix_kb, scheme, applicability), …] or [].
-    A list given as ``met`` receives (fixed, fix_kb) of every range whose fix the host has reached.
+    A list given as ``met`` receives (fixed, fix_kb) of every range whose fix the host has reached; with ``met_line``
+    (major, minor) only a fix of that version line counts.
     """
     normalize = version_normalizer or (lambda value: value)
     # Track enforcement covers every SQL Server release whose GDR/CU build families are
@@ -748,7 +749,8 @@ def _cpe_verdict(installed, rows, version_normalizer=None, preserve_fixes=False,
                     rep, _fv = ordered[0]
                     hits.append((rep[0], rep[5], rep[2], rep[6], scheme, rep[7]))
             elif met is not None:
-                reached = [item for item in (track_fixes if track else fixes) if not iv < item[1]]
+                reached = [item for item in (track_fixes if track else fixes)
+                           if not iv < item[1] and (met_line is None or item[0][2].split(".")[:2] == met_line)]
                 if reached:
                     best = max(reached, key=lambda item: item[1])[0]
                     met.append((best[2], best[6]))
@@ -1123,10 +1125,13 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
                 (src, ctx["introduced"], ctx["fixed"], ctx["last_affected"], scheme,
                  ctx["status"], kb, applicability))
     normalizer = _sql_server_version_for_compare if fam == "sql_server" else None
+    # .NET Framework: 2.0, 3.0, 3.5 and 4.x are numbered on their own and MSRC names the fix of the line whose files changed.
+    # "3.0 is higher than a 2.0 fix" says nothing, so a fix only counts as reached within its own line.
+    met_line = version.split(".")[:2] if pkg == ".net_framework" else None
     findings = {}
     for cid, rows in by_cve.items():
         met = []
-        hits = _cpe_verdict(version, rows, normalizer, fam == "sql_server", servicing_track, met=met)
+        hits = _cpe_verdict(version, rows, normalizer, fam == "sql_server", servicing_track, met=met, met_line=met_line)
         if hits:
             findings[cid] = hits
         elif met and patched is not None:
