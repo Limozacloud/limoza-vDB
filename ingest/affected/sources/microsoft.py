@@ -77,6 +77,12 @@ _BUILD_LIST_SEP = re.compile(r"\s*(?:&|;|,|\band\b)\s*", re.IGNORECASE)
 _DOTNET_CLR_BUILD = re.compile(r"^(?:2\.0\.50727|3\.0\.30729|3\.5\.30729|4\.\d+\.\d+)\.\d+$")
 
 
+def _is_481_clr(build: str) -> bool:
+    """True for a CLR build of .NET Framework 4.8.1 (4.8.9xxx and above; the 4.8 CLR stays 4.8.3xxx-4.8.4xxx)."""
+    p = (build or "").split(".")
+    return len(p) >= 3 and p[0] == "4" and p[1] == "8" and p[2].isdigit() and int(p[2]) >= 9000
+
+
 def _norm_builds(fb: str, product: str) -> list:
     """All comparable builds of one MSRC FixedBuild: one per CLR for the .NET Framework, otherwise the single build of _norm_build."""
     fb = (fb or "").strip()
@@ -254,8 +260,12 @@ def _doc_rows(doc: dict):
                         # a 4.x build of a package that names several lines ("4.6.2/4.7/4.7.1/4.7.2") covers all of them: the range starts at the lowest
                         four = [l for l in _framework_lines(product["product_name"]) if l.startswith("4.")]
                         if prod in _DOTNET_PRODUCTS and fb.startswith("4.") and four:
-                            # 4.8.1 is a package of its own (CLR 4.8.9xxx) next to 4.8 (4.8.4xxx): its own range, or a 4.8.1 build would meet the lower 4.8 fix
-                            intro = min(("4.8.1" if l.startswith("4.8.") else ".".join(l.split(".")[:2]) for l in four), key=_build_key)
+                            # one range per CLR line: the 4.8.1 CLR is 4.8.9xxx, the 4.8 CLR 4.8.4xxx. A package can name builds of both ("4.8.4802.0 AND 4.8.9334.0"); they
+                            # are two lines, not two fix tracks, so they must not share a range (a host that reaches the lower build would count as patched)
+                            if _is_481_clr(fb):
+                                intro = "4.8.9000"
+                            else:
+                                intro = min((".".join(l.split(".")[:2]) for l in four), key=_build_key)
                     yield row(cve_id=cid, coord="cpe", cpe23=cpe, package=cpe.split(":")[4],
                               introduced=intro, fixed=fb, fix_kb=kb, version_scheme="generic",
                               status=st.FIXED, status_raw=sub,
