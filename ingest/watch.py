@@ -237,8 +237,10 @@ def main(argv: list) -> int:
         scan()
         return 0
     while True:
+        minutes = settings()["interval_minutes"]
         try:
             scan()
-        except Exception as e:                                              # the service keeps running, the next round tries again
-            print("watch failed: %s" % str(e)[:300], flush=True)
-        time.sleep(settings()["interval_minutes"] * 60)
+        except Exception as e:                                              # the service keeps running and tries again soon
+            minutes = min(minutes, 5)
+            print("watch failed, next try in %d min: %s" % (minutes, str(e)[:300]), flush=True)
+        time.sleep(minutes * 60)
