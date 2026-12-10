@@ -105,6 +105,7 @@ _DISTRO_CODENAME = {
     "ubuntu-23.04": "lunar", "ubuntu-23.10": "mantic", "ubuntu-24.04": "noble",
     "ubuntu-24.10": "oracular", "ubuntu-25.04": "plucky",
 }
+_UBUNTU_CODENAMES = {v for k, v in _DISTRO_CODENAME.items() if k.startswith("ubuntu-")}
 
 
 def _v(scheme, s):
@@ -403,6 +404,9 @@ def _suse_scope(lane, fixed, host_prod, host_maj, host_cs):
     if fixed and host_cs and _suse_cs(fixed) != host_cs:
         return False
     return True
+
+
+_ESM_LANES = ("esm-infra", "esm-apps", "esm-infra-legacy")
 
 
 def _lane(ptype, version, quals, release=None):
@@ -1156,6 +1160,9 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
             tail, extra = "AND release = ANY(%s)", (rel,)
         if sources is not None:                     # scope to the host's vendor (+ RH baseline)
             tail, extra = tail + " AND source = ANY(%s)", extra + (sources,)
+    elif ptype == "deb" and rel in _UBUNTU_CODENAMES:
+        # After the end of standard support Ubuntu publishes in its ESM lanes (esm-infra/focal, …).
+        tail, extra = "AND release = ANY(%s)", ([rel] + [f"{lane}/{rel}" for lane in _ESM_LANES],)
     else:                                           # deb / ecosystem → exact release or NULL
         tail, extra = "AND (release = %s OR (%s::text IS NULL AND release IS NULL))", (rel, rel)
     sql = base + tail
@@ -1194,6 +1201,12 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     # LTSS shipped the fix). Collect those CVEs so the open `affected` rows in the loop don't
     # re-flag an already-patched host.
     suse_patched = set()
+    # Ubuntu likewise: a host that reaches an ESM fix is not re-flagged by an open standard-lane row.
+    esm_patched = set()
+    if ptype == "deb":
+        for r in rows:
+            if r[4] and str(r[2]).startswith("esm") and is_vulnerable(r[6], version, None, r[4], None, "affected") is False:
+                esm_patched.add(r[0])
     if suse:
         for r in rows:
             if not r[4] or not _suse_scope(r[2], r[4], host_prod, host_maj, host_cs):
@@ -1216,6 +1229,8 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
                 continue                 # foreign SUSE product / major / codestream
             if status == "affected" and fixed is None and cid in suse_patched:
                 continue                 # base "known_affected" but host meets an LTSS/SAP fix
+        if status == "affected" and fixed is None and cid in esm_patched:
+            continue
         ctx = _curate(cid, {"coord": "purl", "ecosystem": eco, "package": primary, "cpe23": None,
                             "release": rel_row, "source": src, "status": status,
                             "fixed": fixed, "introduced": intro, "last_affected": last}, curations)
