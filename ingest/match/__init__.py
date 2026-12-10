@@ -378,6 +378,13 @@ def _suse_majsp(s):
     return (m.group(1), m.group(2)) if m else (None, None)
 
 
+def _suse_own_sp(lane, host_sp):
+    """True when the lane speaks about the host's own service pack (`sles16` is 16.0). Without a
+    known host major nothing is excluded."""
+    maj, sp = _suse_majsp(lane)
+    return not host_sp[0] or (maj, sp or "0") == (host_sp[0], host_sp[1] or "0")
+
+
 def _suse_family(lane, host_prod):
     """True when the SUSE release lane belongs to the host's product family. `sll*` (RHEL rebuild),
     `suse-manager-*`, `suse-microos*`, `leap*`, `ses*`, `caasp*`, openSUSE and Tumbleweed are
@@ -1191,11 +1198,11 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     # CVE-2026-4176 is affected on `perl` yet not_affected on every perl sub-module. Honour it so those
     # bystanders (which carry only an unbounded "affected", no fix) are not flagged; a real fix row is
     # untouched (a shipped fix already means the code was there).
-    # SUSE rows cover every product and service pack of a package, so only a statement for the host's
-    # own one may override (a "not affected" for SLES 11 says nothing about SLES 15 SP7).
+    # SUSE rows cover every product and service pack of a package, and a statement speaks only for its
+    # own one: a "not affected" or an open "affected" for SP5 says nothing about SP7.
     host_sp = _suse_majsp(release or quals.get("distro") or "") if suse else None
     not_affected = {r[0] for r in rows if r[7] == "not_affected"                   # r[0]=cve_id, r[7]=status
-                    and (not suse or (_suse_family(r[2], host_prod) and _suse_majsp(r[2]) == host_sp))}   # r[2]=release
+                    and (not suse or (_suse_family(r[2], host_prod) and _suse_own_sp(r[2], host_sp)))}   # r[2]=release
     # SUSE: a host that MEETS a reachable fix (its build >= a same-codestream fix) is patched, even
     # when the base lane also carries a fix-less `known_affected` for that CVE (base support ended,
     # LTSS shipped the fix). Collect those CVEs so the open `affected` rows in the loop don't
@@ -1227,6 +1234,8 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
         if suse:
             if not _suse_scope(rel_row, fixed, host_prod, host_maj, host_cs):
                 continue                 # foreign SUSE product / major / codestream
+            if fixed is None and not _suse_own_sp(rel_row, host_sp):
+                continue                 # open statement about another service pack
             if status == "affected" and fixed is None and cid in suse_patched:
                 continue                 # base "known_affected" but host meets an LTSS/SAP fix
         if status == "affected" and fixed is None and cid in esm_patched:
