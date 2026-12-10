@@ -105,8 +105,22 @@ def _fmt(findings: dict) -> list:
     return out
 
 
-def _bulk_match(components: list, host=None, positions=None) -> list:
-    """Match a batch; identical (ident, version, release) tuples are computed once."""
+def _cve_state(cve: str, entry: dict) -> dict:
+    """What one CVE means for one component: vulnerable, patched (the fix is reached), not_affected or unknown."""
+    own = next((c for c in entry.get("cves", []) if c["id"] == cve), None)
+    if own:
+        return {"id": cve, "status": "vulnerable", "fixed": own["fixed"], "fix_kb": own["fix_kb"]}
+    if entry["status"] == "unknown":
+        return {"id": cve, "status": "unknown", "fixed": None, "fix_kb": None}
+    fix = (entry.get("_patched") or {}).get(cve)
+    if fix:
+        return {"id": cve, "status": "patched", "fixed": fix[0], "fix_kb": fix[1]}
+    return {"id": cve, "status": "not_affected", "fixed": None, "fix_kb": None}
+
+
+def _bulk_match(components: list, host=None, positions=None, cve=None) -> list:
+    """Match a batch; identical (ident, version, release) tuples are computed once. With `cve` every result also says
+    what that CVE means for the component (field `cve`); everything else in the answer is the same as without it."""
     conn = get_conn()
     try:
         curations = load_curations(conn)          # load once, apply to every component
@@ -198,8 +212,10 @@ def _bulk_match(components: list, host=None, positions=None) -> list:
                             "identity_source": "primary", "_matched_component": ident}
             if k not in cache:
                 try:
+                    fixes_met = {}
+                    want = {"patched": fixes_met} if cve else {}
                     f = match(conn, ident, ver, rel, curations, servicing_track=preferred_track,
-                              host=host, component_metadata=metadata)
+                              host=host, component_metadata=metadata, **want)
                     matched_ident = ident
                     identity_source = "primary"
                     # config/component_map.csv: ask the extra identities of this component. `fallback` rows only
@@ -213,7 +229,7 @@ def _bulk_match(components: list, host=None, positions=None) -> list:
                             try:
                                 part = match(conn, m.identity, m.version, rel if m.identity.startswith("pkg:") else None,
                                              curations, servicing_track=preferred_track, host=host,
-                                             component_metadata=metadata)
+                                             component_metadata=metadata, **want)
                             except Exception:
                                 part = {}
                             added = [cve_id for cve_id in part if cve_id not in merged]
@@ -238,7 +254,7 @@ def _bulk_match(components: list, host=None, positions=None) -> list:
                                 "remediation": remediation(
                                     f, component=matched_ident, version=ver, preferred_track=preferred_track),
                                 "cves": _fmt(f), "identity_source": identity_source,
-                                "_matched_component": matched_ident}
+                                "_matched_component": matched_ident, "_patched": fixes_met}
                 except Exception as e:
                     cache[k] = {"status": "unknown", "cves": [], "error": str(e),
                                 "identity_source": "primary", "_matched_component": ident}
@@ -257,7 +273,7 @@ def _bulk_match(components: list, host=None, positions=None) -> list:
             # Re-match with that version as the installed one — a CVE that drops out is one the repo
             # version fixes (same comparator, vendor scoping, epoch, curations as the real match).
             repo_ver = c.get("repository_version")
-            extra = {}
+            extra = {"cve": _cve_state(cve, entry)} if cve else {}
             if repo_ver:
                 extra["repository_version"] = repo_ver
                 extra["repo_fixed_cves"] = []
@@ -522,7 +538,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": str(e)})
             return self._json(202, out)
         if self.path == "/match":
-            res = _bulk_match_cached(body.get("components") or [], body.get("host"))
+            cve = str(body.get("cve") or "").strip().upper()
+            if cve:      # not from the cache: the cached answers do not know which fixes are reached
+                res = _bulk_match(body.get("components") or [], body.get("host"), cve=cve)
+            else:
+                res = _bulk_match_cached(body.get("components") or [], body.get("host"))
             self._json(200, {
                 "total": len(res),
                 "vulnerable": sum(1 for r in res if r["status"] == "vulnerable"),

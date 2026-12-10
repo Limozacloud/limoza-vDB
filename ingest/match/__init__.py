@@ -155,6 +155,22 @@ def is_vulnerable(scheme, installed, introduced, fixed, last_affected, status):
     return True                                   # affected/wont_fix, no upper bound
 
 
+def meets_fix(scheme, installed, fixed):
+    """True when the installed version is at or above the fix (rpm/deb also by version-release alone, the no-downgrade guard
+    of is_vulnerable). False when there is no fix or the versions can't be compared."""
+    if not fixed:
+        return False
+    iv, fx = _v(scheme, installed), _v(scheme, fixed)
+    if iv is None or fx is None:
+        return False
+    if not iv < fx:
+        return True
+    if scheme in ("rpm", "deb"):
+        hv, fv = _v(scheme, _strip_epoch(installed)), _v(scheme, _strip_epoch(fixed))
+        return hv is not None and fv is not None and hv >= fv
+    return False
+
+
 def parse_purl(purl):
     s = purl[4:] if purl.startswith("pkg:") else purl
     s, _, qs = s.partition("?")
@@ -657,7 +673,7 @@ def _candidate(hit) -> dict:
 
 
 def _cpe_verdict(installed, rows, version_normalizer=None, preserve_fixes=False,
-                 servicing_track=None):
+                 servicing_track=None, met=None):
     """rows for one CVE: (src, introduced, fixed, last, scheme, status, KB, applicability).
 
     Group by ``introduced`` (= one affected range). Within a group the host counts as
@@ -674,6 +690,7 @@ def _cpe_verdict(installed, rows, version_normalizer=None, preserve_fixes=False,
     one CVE instead of just the smallest representative; SQL Server remediation needs
     this to keep GDR and CU tracks separate.
     Returns [(src, status, fixed, fix_kb, scheme, applicability), …] or [].
+    A list given as ``met`` receives (fixed, fix_kb) of every range whose fix the host has reached.
     """
     normalize = version_normalizer or (lambda value: value)
     # Track enforcement covers every SQL Server release whose GDR/CU build families are
@@ -730,6 +747,11 @@ def _cpe_verdict(installed, rows, version_normalizer=None, preserve_fixes=False,
                 else:
                     rep, _fv = ordered[0]
                     hits.append((rep[0], rep[5], rep[2], rep[6], scheme, rep[7]))
+            elif met is not None:
+                reached = [item for item in (track_fixes if track else fixes) if not iv < item[1]]
+                if reached:
+                    best = max(reached, key=lambda item: item[1])[0]
+                    met.append((best[2], best[6]))
         elif lasts:
             if any(iv <= lv for _, lv in lasts):
                 rep = lasts[0][0]
@@ -996,7 +1018,7 @@ def _java_row(host_line, update_field, intro, fixed, last):
 
 
 def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
-              host=None, component_metadata=None):
+              host=None, component_metadata=None, patched=None):
     """Match a CPE 2.3 string (from a binary/registry cataloger) against the cpe lane."""
     key, cv = parse_cpe(cpe)
     version = version or cv
@@ -1101,10 +1123,15 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
                 (src, ctx["introduced"], ctx["fixed"], ctx["last_affected"], scheme,
                  ctx["status"], kb, applicability))
     normalizer = _sql_server_version_for_compare if fam == "sql_server" else None
-    return {cid: hits for cid, rows in by_cve.items()
-            if (hits := _cpe_verdict(
-                version, rows, normalizer, fam == "sql_server", servicing_track,
-            ))}
+    findings = {}
+    for cid, rows in by_cve.items():
+        met = []
+        hits = _cpe_verdict(version, rows, normalizer, fam == "sql_server", servicing_track, met=met)
+        if hits:
+            findings[cid] = hits
+        elif met and patched is not None:
+            patched[cid] = met[-1]
+    return findings
 
 
 def is_third_party_build(purl):
@@ -1120,15 +1147,16 @@ def is_third_party_build(purl):
 
 
 def match(conn, purl, version=None, release=None, curations=None, servicing_track=None,
-          host=None, component_metadata=None):
-    """Return {cve_id: [(source, status, fixed, fix_kb, scheme), …]} for the vulnerable hits."""
+          host=None, component_metadata=None, patched=None):
+    """Return {cve_id: [(source, status, fixed, fix_kb, scheme), …]} for the vulnerable hits.
+    A dict given as ``patched`` receives {cve_id: (fixed, fix_kb)} for CVEs whose fix the installed version has reached."""
     if is_third_party_build(purl):
         return {}                                   # no distro rules for a third-party build
     if curations is None:
         curations = load_curations(conn)
     if purl.startswith("cpe:"):
         return match_cpe(conn, purl, version, curations, servicing_track,
-                         host=host, component_metadata=component_metadata)
+                         host=host, component_metadata=component_metadata, patched=patched)
     ptype, name, pv, quals, namespace = parse_purl(purl)
     version = version or pv
     if not version:
@@ -1240,6 +1268,8 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
             continue                     # VEX not_affected overrides the co-rebuild "affected"
         if is_vulnerable(scheme, version, ctx["introduced"], ctx["fixed"], ctx["last_affected"], ctx["status"]):
             findings.setdefault(cid, []).append((src, ctx["status"], ctx["fixed"], None, scheme))
+        elif patched is not None and ctx["status"] not in _SKIP and meets_fix(scheme, version, ctx["fixed"]):
+            patched[cid] = (ctx["fixed"], None)
     return findings
 
 
