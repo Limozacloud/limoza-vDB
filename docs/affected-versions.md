@@ -144,7 +144,7 @@ a subset of that CVE's rows:
 
 The shared matcher (`ingest/match`) holds a scanned component against `affected`,
 exposed as the [`vdb match`](running/cli.md#match) CLI and the
-[`check_vulnerable`](running/mcp.md#tools) MCP tool.
+[`POST /match`](running/rest-api.md) endpoint.
 
 - **purl input** → ecosystem + release lookup, version-compared with
   [`univers`](https://github.com/aboutcode-org/univers) per scheme. For deb the **source**

@@ -1,6 +1,6 @@
 """Plain REST API — bulk match + LVE create, no LLM, zero per-call cost.
 
-Runs the same matcher core as `vdb match` / the MCP tools, but as a direct HTTP service
+Runs the same matcher core as `vdb match`, but as a direct HTTP service
 for batch callers (a scanner / Windmill posting tens of thousands of components at once).
 No model is involved, so there is no token cost — just a DB lookup.
 

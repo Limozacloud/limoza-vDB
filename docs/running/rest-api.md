@@ -1,8 +1,7 @@
 # REST API
 
 A plain HTTP API for **batch** callers — a scanner or pipeline (e.g. Windmill) that posts
-many components at once and gets matches back, with **no LLM and no per-call token cost**
-(unlike the [MCP tools](mcp.md), which a model drives). It runs the same matcher core as
+many components at once and gets matches back, with **no LLM and no per-call token cost**. It runs the same matcher core as
 [`vdb match`](cli.md#match), served by the `api` container (`vdb api`).
 
 Auth: a Bearer HS256 JWT — the same token [`vdb create-token`](cli.md#create-token) mints —
@@ -208,7 +207,7 @@ A read-only token gets `403`.
 { "product": "cpe:2.3:a:notepad-plus-plus:notepad++:*:*:*:*:*:*:*:*", "title": "Notepad++ < 8.7.4 RCE", "fixed": "8.7.4" }
 ```
 → `201 { "created": true, "id": "LVE-2026-0001", … }`. The new entry is matched immediately
-(by this API, `vdb match`, and the MCP tools). Identify the product with a CPE 2.3 string or an
+(by this API and `vdb match`). Identify the product with a CPE 2.3 string or an
 ecosystem/distro purl (rpm/deb/apk/pypi/npm/gem/golang/maven/cargo) — generic purls
 (`pkg:generic/…`) are rejected, since they never match a scanned component.
 
@@ -254,16 +253,3 @@ production at `vdb-api.limoza.cloud`):
 ```bash
 docker compose up -d api
 ```
-
-## REST vs MCP — same data, different caller
-
-| | REST (`/match`, `/lve`, `/curation`) | MCP (`match_bulk`, …) |
-|--|--|--|
-| Caller | a scanner / pipeline (curl, Windmill) | an LLM agent (Claude, …) |
-| Cost | none — direct DB lookup | model tokens per call |
-| Best for | large batches (10k+ components) | interactive, conversational checks |
-| Writes | yes — LVE + curation (role-gated) | no — read-only |
-
-Both share the matcher core and see the same data (including LVEs and curations). All writes
-(LVEs, curations) go through REST (or the equivalent GraphQL mutations); the MCP server is
-read-only.
