@@ -105,6 +105,7 @@ _DISTRO_CODENAME = {
     "ubuntu-23.04": "lunar", "ubuntu-23.10": "mantic", "ubuntu-24.04": "noble",
     "ubuntu-24.10": "oracular", "ubuntu-25.04": "plucky",
 }
+_UBUNTU_CODENAMES = {v for k, v in _DISTRO_CODENAME.items() if k.startswith("ubuntu-")}
 
 
 def _v(scheme, s):
@@ -377,6 +378,13 @@ def _suse_majsp(s):
     return (m.group(1), m.group(2)) if m else (None, None)
 
 
+def _suse_own_sp(lane, host_sp):
+    """True when the lane speaks about the host's own service pack (`sles16` is 16.0). Without a
+    known host major nothing is excluded."""
+    maj, sp = _suse_majsp(lane)
+    return not host_sp[0] or (maj, sp or "0") == (host_sp[0], host_sp[1] or "0")
+
+
 def _suse_family(lane, host_prod):
     """True when the SUSE release lane belongs to the host's product family. `sll*` (RHEL rebuild),
     `suse-manager-*`, `suse-microos*`, `leap*`, `ses*`, `caasp*`, openSUSE and Tumbleweed are
@@ -403,6 +411,9 @@ def _suse_scope(lane, fixed, host_prod, host_maj, host_cs):
     if fixed and host_cs and _suse_cs(fixed) != host_cs:
         return False
     return True
+
+
+_ESM_LANES = ("esm-infra", "esm-apps", "esm-infra-legacy")
 
 
 def _lane(ptype, version, quals, release=None):
@@ -1128,7 +1139,9 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     binary = (unquote(purl.split("?", 1)[0].split("@", 1)[0].rsplit("/", 1)[-1]).lower()
               if ptype in ("rpm", "deb") else None)
     primary = binary or name.lower()
-    source_pkg = (quals.get("upstream") or "").lower()
+    # `name` is the upstream source as parse_purl normalised it: Ubuntu's signed kernels carry
+    # upstream=linux-signed, but the advisories are keyed on `linux`.
+    source_pkg = name.lower() if quals.get("upstream") else ""
     # SUSE/SLE hosts get their own lane (codestream + support-line scoping below); they are not part
     # of the RHEL-family elN pool and must never be vendor-scoped to it.
     suse = ptype == "rpm" and _is_suse(release or quals.get("distro"), namespace, version)
@@ -1154,6 +1167,9 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
             tail, extra = "AND release = ANY(%s)", (rel,)
         if sources is not None:                     # scope to the host's vendor (+ RH baseline)
             tail, extra = tail + " AND source = ANY(%s)", extra + (sources,)
+    elif ptype == "deb" and rel in _UBUNTU_CODENAMES:
+        # After the end of standard support Ubuntu publishes in its ESM lanes (esm-infra/focal, …).
+        tail, extra = "AND release = ANY(%s)", ([rel] + [f"{lane}/{rel}" for lane in _ESM_LANES],)
     else:                                           # deb / ecosystem → exact release or NULL
         tail, extra = "AND (release = %s OR (%s::text IS NULL AND release IS NULL))", (rel, rel)
     sql = base + tail
@@ -1182,12 +1198,22 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     # CVE-2026-4176 is affected on `perl` yet not_affected on every perl sub-module. Honour it so those
     # bystanders (which carry only an unbounded "affected", no fix) are not flagged; a real fix row is
     # untouched (a shipped fix already means the code was there).
-    not_affected = {r[0] for r in rows if r[7] == "not_affected"}   # r[0]=cve_id, r[7]=status
+    # SUSE rows cover every product and service pack of a package, and a statement speaks only for its
+    # own one: a "not affected" or an open "affected" for SP5 says nothing about SP7.
+    host_sp = _suse_majsp(release or quals.get("distro") or "") if suse else None
+    not_affected = {r[0] for r in rows if r[7] == "not_affected"                   # r[0]=cve_id, r[7]=status
+                    and (not suse or (_suse_family(r[2], host_prod) and _suse_own_sp(r[2], host_sp)))}   # r[2]=release
     # SUSE: a host that MEETS a reachable fix (its build >= a same-codestream fix) is patched, even
     # when the base lane also carries a fix-less `known_affected` for that CVE (base support ended,
     # LTSS shipped the fix). Collect those CVEs so the open `affected` rows in the loop don't
     # re-flag an already-patched host.
     suse_patched = set()
+    # Ubuntu likewise: a host that reaches an ESM fix is not re-flagged by an open standard-lane row.
+    esm_patched = set()
+    if ptype == "deb":
+        for r in rows:
+            if r[4] and str(r[2]).startswith("esm") and is_vulnerable(r[6], version, None, r[4], None, "affected") is False:
+                esm_patched.add(r[0])
     if suse:
         for r in rows:
             if not r[4] or not _suse_scope(r[2], r[4], host_prod, host_maj, host_cs):
@@ -1208,8 +1234,12 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
         if suse:
             if not _suse_scope(rel_row, fixed, host_prod, host_maj, host_cs):
                 continue                 # foreign SUSE product / major / codestream
+            if fixed is None and not _suse_own_sp(rel_row, host_sp):
+                continue                 # open statement about another service pack
             if status == "affected" and fixed is None and cid in suse_patched:
                 continue                 # base "known_affected" but host meets an LTSS/SAP fix
+        if status == "affected" and fixed is None and cid in esm_patched:
+            continue
         ctx = _curate(cid, {"coord": "purl", "ecosystem": eco, "package": primary, "cpe23": None,
                             "release": rel_row, "source": src, "status": status,
                             "fixed": fixed, "introduced": intro, "last_affected": last}, curations)
