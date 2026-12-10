@@ -1304,7 +1304,9 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
         if is_vulnerable(scheme, version, ctx["introduced"], ctx["fixed"], ctx["last_affected"], ctx["status"]):
             findings.setdefault(cid, []).append((src, ctx["status"], ctx["fixed"], None, scheme))
         elif patched is not None and ctx["status"] not in _SKIP and meets_fix(scheme, version, ctx["fixed"]):
-            patched[cid] = (ctx["fixed"], None)
+            # several lines can be reached (el8_4 … el8_10): name the highest, not whichever row came last
+            if cid not in patched or _v(scheme, ctx["fixed"]) > _v(scheme, patched[cid][0]):
+                patched[cid] = (ctx["fixed"], None)
     return findings
 
 
