@@ -1128,7 +1128,9 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     binary = (unquote(purl.split("?", 1)[0].split("@", 1)[0].rsplit("/", 1)[-1]).lower()
               if ptype in ("rpm", "deb") else None)
     primary = binary or name.lower()
-    source_pkg = (quals.get("upstream") or "").lower()
+    # `name` is the upstream source as parse_purl normalised it: Ubuntu's signed kernels carry
+    # upstream=linux-signed, but the advisories are keyed on `linux`.
+    source_pkg = name.lower() if quals.get("upstream") else ""
     # SUSE/SLE hosts get their own lane (codestream + support-line scoping below); they are not part
     # of the RHEL-family elN pool and must never be vendor-scoped to it.
     suse = ptype == "rpm" and _is_suse(release or quals.get("distro"), namespace, version)
@@ -1182,7 +1184,11 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     # CVE-2026-4176 is affected on `perl` yet not_affected on every perl sub-module. Honour it so those
     # bystanders (which carry only an unbounded "affected", no fix) are not flagged; a real fix row is
     # untouched (a shipped fix already means the code was there).
-    not_affected = {r[0] for r in rows if r[7] == "not_affected"}   # r[0]=cve_id, r[7]=status
+    # SUSE rows cover every product and service pack of a package, so only a statement for the host's
+    # own one may override (a "not affected" for SLES 11 says nothing about SLES 15 SP7).
+    host_sp = _suse_majsp(release or quals.get("distro") or "") if suse else None
+    not_affected = {r[0] for r in rows if r[7] == "not_affected"                   # r[0]=cve_id, r[7]=status
+                    and (not suse or (_suse_family(r[2], host_prod) and _suse_majsp(r[2]) == host_sp))}   # r[2]=release
     # SUSE: a host that MEETS a reachable fix (its build >= a same-codestream fix) is patched, even
     # when the base lane also carries a fix-less `known_affected` for that CVE (base support ended,
     # LTSS shipped the fix). Collect those CVEs so the open `affected` rows in the loop don't
