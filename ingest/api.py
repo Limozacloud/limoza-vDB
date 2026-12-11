@@ -21,14 +21,23 @@ Run: `vdb api` (or `python -m ingest.api`); listens on $API_PORT (default 8770).
 """
 import base64
 import datetime
+import gzip
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
+import select
+import socket
+import sys
+import threading
 import time
+from concurrent.futures.process import BrokenProcessPool
+from logging.handlers import TimedRotatingFileHandler
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from ingest import match_pool
 from ingest.component_alias import temporary_cpe_alias
 from ingest.core.db import get_conn
 from ingest.match import (_sharepoint_product_line, cpe_qualifiers, is_third_party_build,
@@ -95,7 +104,60 @@ def _fmt(findings: dict) -> list:
     return out
 
 
-def _bulk_match(components: list, host=None) -> list:
+_LOG, _LOG_LOCK = None, threading.Lock()
+
+
+def _log(message: str) -> None:
+    """Request log (sizes and durations, never content): a file, rotated at midnight UTC, one old day kept."""
+    global _LOG
+    with _LOG_LOCK:
+        if _LOG is None:
+            logger = logging.getLogger("vdb.match")
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
+            try:
+                handler = TimedRotatingFileHandler(os.environ.get("MATCH_LOG_FILE", "/tmp/vdb-match.log"),
+                                                   when="midnight", backupCount=1, utc=True, encoding="utf-8")
+            except OSError:
+                handler = logging.StreamHandler(sys.stdout)
+            formatter = logging.Formatter("%(asctime)sZ %(message)s")
+            formatter.converter = time.gmtime
+            handler.setFormatter(formatter)
+            logger.addHandler(handler)
+            _LOG = logger
+    _LOG.info(message)
+
+
+class _ClientGone(Exception):
+    """The caller closed the connection: nobody is waiting for this answer any more."""
+
+
+def _client_gone(sock) -> bool:
+    """True when the peer has closed the connection. Only valid after the request body was read:
+    a readable socket then means end of stream (or a further request, which is left unread)."""
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable) and not sock.recv(1, socket.MSG_PEEK)
+    except OSError:
+        return True
+
+
+def _match_any(components: list, host=None, gone=None) -> list:
+    """Large batches on several cores, small ones in this process."""
+    if match_pool.usable(components):
+        try:
+            results, done = match_pool.run(components, {"host": host}, gone)
+        except BrokenProcessPool:
+            _log("match: a worker process died, computing in one process")
+        else:
+            if results is None:
+                _log(f"match aborted: client gone after {done} of {len(components)} components")
+                raise _ClientGone
+            return results
+    return _bulk_match(components, host, gone=gone)
+
+
+def _bulk_match(components: list, host=None, gone=None) -> list:
     """Match a batch; identical (ident, version, release) tuples are computed once."""
     conn = get_conn()
     try:
@@ -108,7 +170,10 @@ def _bulk_match(components: list, host=None) -> list:
         # making a Standard-Server record Hotpatch-applicable). glance stamps each component's own host
         # context into its CPE, so each is self-contained; the request-host only fills genuine gaps.
         request_host = dict(host) if isinstance(host, dict) else {}
-        for c in components:
+        for done, c in enumerate(components):
+            if gone and gone():
+                _log(f"match aborted: client gone after {done} of {len(components)} components")
+                raise _ClientGone
             purl, cpe = c.get("purl") or "", c.get("cpe") or ""
             # a generic purl (pkg:generic/…) carries no ecosystem and never matches; prefer
             # the CPE then. A real ecosystem purl (rpm/deb/pypi/…) wins over the CPE.
@@ -350,6 +415,11 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        # match answers are large and very repetitive; compress when the caller says it can read it
+        if len(body) > 1024 and "gzip" in self.headers.get("Accept-Encoding", ""):
+            body = gzip.compress(body, 5)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -376,7 +446,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "invalid json"})
 
         if self.path == "/match":
-            res = _bulk_match(body.get("components") or [], body.get("host"))
+            components = body.get("components") or []
+            started = time.monotonic()
+            try:
+                res = _match_any(components, body.get("host"), gone=lambda: _client_gone(self.connection))
+            except _ClientGone:
+                self.close_connection = True
+                return
+            # size and duration only, never the content of the request
+            _log(f"match: {len(components)} components "
+                  f"({sum(1 for c in components if c.get('cpe'))} with cpe) in {time.monotonic() - started:.1f}s")
             self._json(200, {
                 "total": len(res),
                 "vulnerable": sum(1 for r in res if r["status"] == "vulnerable"),
