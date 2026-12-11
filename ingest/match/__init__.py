@@ -1275,6 +1275,11 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
             hv, fv = _v(r[6], _strip_epoch(version)), _v(r[6], _strip_epoch(r[4]))   # r[6]=scheme
             if hv is not None and fv is not None and hv >= fv:
                 suse_patched.add(r[0])
+    # RHEL: a minor-line build (.elN_M) that reaches every fix its OWN line has for a CVE carries that fix. A higher
+    # build number on another minor line (matched under MATCH_RHEL_ASSUME_LATEST_MINOR) must not re-flag it.
+    tag = _DIST.search(version or "") if ptype == "rpm" and not suse else None
+    own_line = f"el{tag.group(1)}" if tag and "_" in tag.group(1) else None
+    own_met, own_open = {}, set()             # cve_id -> highest own-line fix reached / cve_ids with one not reached
     findings = {}
     for cid, src, rel_row, intro, fixed, last, scheme, status, sraw, mstream in rows:
         if sraw in _SKIP_RAW:            # deprioritised vendor fix-state (Red Hat "Fix deferred")
@@ -1301,12 +1306,22 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
             continue                                              # suppressed by a curation rule
         if ctx["status"] == "affected" and ctx["fixed"] is None and cid in not_affected:
             continue                     # VEX not_affected overrides the co-rebuild "affected"
+        if own_line and rel_row == own_line and ctx["fixed"] and ctx["status"] not in _SKIP:
+            if not meets_fix(scheme, version, ctx["fixed"]):
+                own_open.add(cid)
+            elif cid not in own_met or _v(scheme, ctx["fixed"]) > _v(scheme, own_met[cid][0]):
+                own_met[cid] = (ctx["fixed"], scheme)
         if is_vulnerable(scheme, version, ctx["introduced"], ctx["fixed"], ctx["last_affected"], ctx["status"]):
             findings.setdefault(cid, []).append((src, ctx["status"], ctx["fixed"], None, scheme))
         elif patched is not None and ctx["status"] not in _SKIP and meets_fix(scheme, version, ctx["fixed"]):
             # several lines can be reached (el8_4 … el8_10): name the highest, not whichever row came last
             if cid not in patched or _v(scheme, ctx["fixed"]) > _v(scheme, patched[cid][0]):
                 patched[cid] = (ctx["fixed"], None)
+    for cid, (fix, _) in own_met.items():
+        if cid not in own_open:
+            findings.pop(cid, None)
+            if patched is not None:
+                patched.setdefault(cid, (fix, None))
     return findings
 
 
