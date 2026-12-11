@@ -395,12 +395,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "invalid json"})
 
         if self.path == "/match":
+            components = body.get("components") or []
+            started = time.monotonic()
             try:
-                res = _bulk_match(body.get("components") or [], body.get("host"),
-                                  gone=lambda: _client_gone(self.connection))
+                res = _bulk_match(components, body.get("host"), gone=lambda: _client_gone(self.connection))
             except _ClientGone:
                 self.close_connection = True
                 return
+            # size and duration only, never the content of the request
+            print(f"match: {len(components)} components "
+                  f"({sum(1 for c in components if c.get('cpe'))} with cpe) in {time.monotonic() - started:.1f}s",
+                  flush=True)
             self._json(200, {
                 "total": len(res),
                 "vulnerable": sum(1 for r in res if r["status"] == "vulnerable"),

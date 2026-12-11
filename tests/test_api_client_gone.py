@@ -1,8 +1,9 @@
-"""/match stops computing when the caller has closed the connection."""
+"""/match: stop when the caller is gone, parse a version once, log size and duration."""
 import json
 import socket
 import threading
 import time
+import urllib.request
 from http.server import ThreadingHTTPServer
 
 from ingest import api
@@ -59,3 +60,26 @@ def test_waiting_caller_gets_the_whole_answer(monkeypatch):
     _stub(monkeypatch, calls)
     assert len(api._bulk_match([{"purl": f"pkg:pypi/p{i}@1"} for i in range(5)], gone=lambda: False)) == 5
     assert len(calls) == 5
+
+
+def test_a_version_is_parsed_once():
+    from ingest import match
+
+    assert match._v("generic", "1.2.3") is match._v("generic", "1.2.3")
+    assert match._v("generic", "1.2.3") < match._v("generic", "1.10")
+
+
+def test_size_and_duration_are_logged_without_content(monkeypatch, capsys):
+    _stub(monkeypatch, [])
+    server = ThreadingHTTPServer(("127.0.0.1", 0), api.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    body = json.dumps({"components": [{"purl": "pkg:pypi/secretname@1"}]}).encode()
+    try:
+        url = "http://127.0.0.1:%d/match" % server.server_address[1]
+        urllib.request.urlopen(urllib.request.Request(url, body), timeout=10).read()
+        time.sleep(0.2)
+    finally:
+        server.shutdown()
+        server.server_close()
+    out = capsys.readouterr().out
+    assert "match: 1 components (0 with cpe) in " in out and "secretname" not in out
