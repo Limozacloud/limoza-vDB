@@ -21,6 +21,7 @@ Run: `vdb api` (or `python -m ingest.api`); listens on $API_PORT (default 8770).
 """
 import base64
 import datetime
+import gzip
 import hashlib
 import hmac
 import json
@@ -369,6 +370,11 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        # match answers are large and very repetitive; compress when the caller says it can read it
+        if len(body) > 1024 and "gzip" in self.headers.get("Accept-Encoding", ""):
+            body = gzip.compress(body, 5)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

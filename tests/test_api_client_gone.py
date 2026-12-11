@@ -1,4 +1,5 @@
 """/match: stop when the caller is gone, parse a version once, log size and duration."""
+import gzip
 import json
 import socket
 import threading
@@ -83,3 +84,21 @@ def test_size_and_duration_are_logged_without_content(monkeypatch, capsys):
         server.server_close()
     out = capsys.readouterr().out
     assert "match: 1 components (0 with cpe) in " in out and "secretname" not in out
+
+
+def test_answers_are_compressed_only_on_request(monkeypatch):
+    monkeypatch.setattr(api, "_bulk_match", lambda *a, **k: [{"status": "compliant", "cves": [], "n": i} for i in range(100)])
+    monkeypatch.setattr(api, "_SECRET", "")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), api.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = "http://127.0.0.1:%d/match" % server.server_address[1]
+    try:
+        plain = urllib.request.urlopen(urllib.request.Request(url, b"{}"), timeout=10)
+        packed = urllib.request.urlopen(urllib.request.Request(url, b"{}", {"Accept-Encoding": "gzip"}), timeout=10)
+        a, b = plain.read(), packed.read()
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert plain.headers.get("Content-Encoding") is None
+    assert packed.headers.get("Content-Encoding") == "gzip"
+    assert gzip.decompress(b) == a and len(b) < len(a) / 3
