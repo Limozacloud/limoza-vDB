@@ -26,6 +26,8 @@ import hmac
 import json
 import os
 import re
+import select
+import socket
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -95,7 +97,21 @@ def _fmt(findings: dict) -> list:
     return out
 
 
-def _bulk_match(components: list, host=None) -> list:
+class _ClientGone(Exception):
+    """The caller closed the connection: nobody is waiting for this answer any more."""
+
+
+def _client_gone(sock) -> bool:
+    """True when the peer has closed the connection. Only valid after the request body was read:
+    a readable socket then means end of stream (or a further request, which is left unread)."""
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable) and not sock.recv(1, socket.MSG_PEEK)
+    except OSError:
+        return True
+
+
+def _bulk_match(components: list, host=None, gone=None) -> list:
     """Match a batch; identical (ident, version, release) tuples are computed once."""
     conn = get_conn()
     try:
@@ -108,7 +124,10 @@ def _bulk_match(components: list, host=None) -> list:
         # making a Standard-Server record Hotpatch-applicable). glance stamps each component's own host
         # context into its CPE, so each is self-contained; the request-host only fills genuine gaps.
         request_host = dict(host) if isinstance(host, dict) else {}
-        for c in components:
+        for done, c in enumerate(components):
+            if gone and gone():
+                print(f"match aborted: client gone after {done} of {len(components)} components", flush=True)
+                raise _ClientGone
             purl, cpe = c.get("purl") or "", c.get("cpe") or ""
             # a generic purl (pkg:generic/…) carries no ecosystem and never matches; prefer
             # the CPE then. A real ecosystem purl (rpm/deb/pypi/…) wins over the CPE.
@@ -376,7 +395,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "invalid json"})
 
         if self.path == "/match":
-            res = _bulk_match(body.get("components") or [], body.get("host"))
+            try:
+                res = _bulk_match(body.get("components") or [], body.get("host"),
+                                  gone=lambda: _client_gone(self.connection))
+            except _ClientGone:
+                self.close_connection = True
+                return
             self._json(200, {
                 "total": len(res),
                 "vulnerable": sum(1 for r in res if r["status"] == "vulnerable"),
