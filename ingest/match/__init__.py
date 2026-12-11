@@ -432,6 +432,19 @@ def _suse_scope(lane, fixed, host_prod, host_maj, host_cs):
 
 _ESM_LANES = ("esm-infra", "esm-apps", "esm-infra-legacy")
 
+# The SUSE release lanes one package has rows for, read lane by lane from the index
+# idx_affected_pkg_rel (ecosystem, lower(package), release, source): a few hundred index probes
+# instead of reading every row of the package (kernel-default has 1.4 million).
+_SUSE_LANES_SQL = """
+WITH RECURSIVE t AS (
+  (SELECT release FROM affected WHERE ecosystem = 'rpm' AND lower(package) = %s AND source = 'suse'
+   AND release IS NOT NULL ORDER BY release LIMIT 1)
+  UNION ALL
+  SELECT (SELECT release FROM affected WHERE ecosystem = 'rpm' AND lower(package) = %s AND source = 'suse'
+          AND release > t.release ORDER BY release LIMIT 1)
+  FROM t WHERE t.release IS NOT NULL)
+SELECT release FROM t WHERE release IS NOT NULL"""
+
 
 def _lane(ptype, version, quals, release=None):
     """→ (ecosystem, release) for the affected lookup. `release` may be a list (rpm streams)."""
@@ -1204,16 +1217,16 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     host_cs = _suse_cs(version) if suse else None
     _hd = (release or quals.get("distro") or namespace or "").lower()
     host_prod = "sled" if _hd.startswith("sled") else "sles"
-    host_maj = _suse_majsp(release or quals.get("distro") or "")[0] if suse else None
+    host_sp = _suse_majsp(release or quals.get("distro") or "") if suse else None
+    host_maj = host_sp[0] if suse else None
     # rpm: scope the shared elN pool to the host's own vendor (+ RH baseline) so a clone's
     # vendor-specific rows (Oracle ksplice, …) don't leak in. Unknown vendor → None → no filter.
     sources = _rpm_sources(release or quals.get("distro"), namespace) if (ptype == "rpm" and not suse) else None
     base = ("SELECT cve_id, source, release, introduced, fixed, last_affected, "
             "version_scheme, status, status_raw, module_stream FROM affected "
             "WHERE ecosystem = %s AND lower(package) = %s ")
-    if suse:                                         # SUSE → fetch its own rows; never the RHEL-
-        #   rebuild `sll*` product nor the release-less noise. Precise scoping is done per-row below.
-        tail, extra = "AND source = 'suse' AND release IS NOT NULL AND release NOT LIKE 'sll%%'", ()
+    if suse:                                         # SUSE → its own rows, see _fetch
+        tail, extra = "", ()
     elif isinstance(rel, list):                     # rpm → match the major + minor streams
         if _RHEL_ASSUME_LATEST_MINOR:               # central switch: whole major, every minor line
             # rel[0] is the base `elN` stream (always first from _el_streams); split_part keeps every
@@ -1231,13 +1244,30 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     sql = base + tail
 
     def _fetch(pkg):
+        """(rows, known). `known`: the package has rows at all, also when none is in the host's scope."""
         with conn.cursor() as cur:
-            cur.execute(sql, (eco, pkg) + extra)
-            return cur.fetchall()
+            if not suse:
+                cur.execute(sql, (eco, pkg) + extra)
+                found = cur.fetchall()
+                return found, bool(found)
+            # SUSE has a row per product and service pack (kernel-default: 1.4 million). Ask only for
+            # the rows the checks below keep: lanes of the host's product family and major; of those a
+            # fix on the host's codestream, and a statement without a fix only for the host's own
+            # service pack. Never the RHEL rebuild `sll*` nor rows without a release.
+            cur.execute(_SUSE_LANES_SQL, (pkg, pkg))
+            lanes = [r[0] for r in cur.fetchall() if not r[0].startswith("sll")]
+            major = [lane for lane in lanes if _suse_scope(lane, None, host_prod, host_maj, host_cs)]
+            if not major:
+                return [], bool(lanes)
+            own = [lane for lane in major if _suse_own_sp(lane, host_sp)]
+            fix, like = ("fixed IS NOT NULL AND fixed LIKE %s", (f"%-{host_cs}.%",)) if host_cs else ("fixed IS NOT NULL", ())
+            cur.execute(base + "AND source = 'suse' AND release = ANY(%s) AND ((release = ANY(%s) AND "
+                        f"(fixed IS NULL OR status = 'not_affected')) OR ({fix}))", (eco, pkg, major, own) + like)
+            return cur.fetchall(), True
 
-    rows = _fetch(primary)
-    if not rows and source_pkg and source_pkg != primary:
-        rows = _fetch(source_pkg)        # source fallback (deb; or an rpm binary OVAL didn't test)
+    rows, known = _fetch(primary)
+    if not known and source_pkg and source_pkg != primary:
+        rows, _ = _fetch(source_pkg)     # source fallback (deb; or an rpm binary OVAL didn't test)
     host_var = _variant(version)         # fips/ksplice host only compares to its own variant's fixes
     # AppStream module stream (nodejs:18, php:8.0) from glance's `rpmmod` qualifier. The streams are
     # parallel, independently maintained lines — a host on nodejs:10 must NOT be flagged against a
@@ -1256,7 +1286,6 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     # untouched (a shipped fix already means the code was there).
     # SUSE rows cover every product and service pack of a package, and a statement speaks only for its
     # own one: a "not affected" or an open "affected" for SP5 says nothing about SP7.
-    host_sp = _suse_majsp(release or quals.get("distro") or "") if suse else None
     not_affected = {r[0] for r in rows if r[7] == "not_affected"                   # r[0]=cve_id, r[7]=status
                     and (not suse or (_suse_family(r[2], host_prod) and _suse_own_sp(r[2], host_sp)))}   # r[2]=release
     # SUSE: a host that MEETS a reachable fix (its build >= a same-codestream fix) is patched, even
