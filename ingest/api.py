@@ -25,13 +25,19 @@ import gzip
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import select
 import socket
+import sys
+import threading
 import time
+from concurrent.futures.process import BrokenProcessPool
+from logging.handlers import TimedRotatingFileHandler
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from ingest import match_pool
 from ingest.component_alias import temporary_cpe_alias
 from ingest.core.db import get_conn
 from ingest.match import (_sharepoint_product_line, cpe_qualifiers, is_third_party_build,
@@ -98,6 +104,30 @@ def _fmt(findings: dict) -> list:
     return out
 
 
+_LOG, _LOG_LOCK = None, threading.Lock()
+
+
+def _log(message: str) -> None:
+    """Request log (sizes and durations, never content): a file, rotated at midnight UTC, one old day kept."""
+    global _LOG
+    with _LOG_LOCK:
+        if _LOG is None:
+            logger = logging.getLogger("vdb.match")
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
+            try:
+                handler = TimedRotatingFileHandler(os.environ.get("MATCH_LOG_FILE", "/tmp/vdb-match.log"),
+                                                   when="midnight", backupCount=1, utc=True, encoding="utf-8")
+            except OSError:
+                handler = logging.StreamHandler(sys.stdout)
+            formatter = logging.Formatter("%(asctime)sZ %(message)s")
+            formatter.converter = time.gmtime
+            handler.setFormatter(formatter)
+            logger.addHandler(handler)
+            _LOG = logger
+    _LOG.info(message)
+
+
 class _ClientGone(Exception):
     """The caller closed the connection: nobody is waiting for this answer any more."""
 
@@ -110,6 +140,21 @@ def _client_gone(sock) -> bool:
         return bool(readable) and not sock.recv(1, socket.MSG_PEEK)
     except OSError:
         return True
+
+
+def _match_any(components: list, host=None, gone=None) -> list:
+    """Large batches on several cores, small ones in this process."""
+    if match_pool.usable(components):
+        try:
+            results, done = match_pool.run(components, {"host": host}, gone)
+        except BrokenProcessPool:
+            _log("match: a worker process died, computing in one process")
+        else:
+            if results is None:
+                _log(f"match aborted: client gone after {done} of {len(components)} components")
+                raise _ClientGone
+            return results
+    return _bulk_match(components, host, gone=gone)
 
 
 def _bulk_match(components: list, host=None, gone=None) -> list:
@@ -127,7 +172,7 @@ def _bulk_match(components: list, host=None, gone=None) -> list:
         request_host = dict(host) if isinstance(host, dict) else {}
         for done, c in enumerate(components):
             if gone and gone():
-                print(f"match aborted: client gone after {done} of {len(components)} components", flush=True)
+                _log(f"match aborted: client gone after {done} of {len(components)} components")
                 raise _ClientGone
             purl, cpe = c.get("purl") or "", c.get("cpe") or ""
             # a generic purl (pkg:generic/…) carries no ecosystem and never matches; prefer
@@ -404,14 +449,13 @@ class Handler(BaseHTTPRequestHandler):
             components = body.get("components") or []
             started = time.monotonic()
             try:
-                res = _bulk_match(components, body.get("host"), gone=lambda: _client_gone(self.connection))
+                res = _match_any(components, body.get("host"), gone=lambda: _client_gone(self.connection))
             except _ClientGone:
                 self.close_connection = True
                 return
             # size and duration only, never the content of the request
-            print(f"match: {len(components)} components "
-                  f"({sum(1 for c in components if c.get('cpe'))} with cpe) in {time.monotonic() - started:.1f}s",
-                  flush=True)
+            _log(f"match: {len(components)} components "
+                  f"({sum(1 for c in components if c.get('cpe'))} with cpe) in {time.monotonic() - started:.1f}s")
             self._json(200, {
                 "total": len(res),
                 "vulnerable": sum(1 for r in res if r["status"] == "vulnerable"),
