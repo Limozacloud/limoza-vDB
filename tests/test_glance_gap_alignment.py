@@ -39,3 +39,20 @@ def test_jetbrains_pycharm_cna_ranges_become_cpe_rows(monkeypatch):
     cpe, intro, fixed = COLS.index("cpe23"), COLS.index("introduced"), COLS.index("fixed")
     assert sorted((r[intro], r[fixed]) for r in rows) == [("0", "2025.3.6.2"), ("2026.2", "2026.2.4")]
     assert {r[cpe] for r in rows} == {"cpe:2.3:a:jetbrains:pycharm:*:*:*:*:*:*:*:*"}
+
+
+def test_apache_http_server_cna_range_becomes_cpe_row(monkeypatch):
+    monkeypatch.setattr(cpe_norm, "_VP", {("apache", "http_server")})
+    monkeypatch.setattr(cpe_norm, "_VPU", set())
+    doc = {
+        "cveMetadata": {"cveId": "CVE-2026-130807"},
+        "containers": {"cna": {"affected": [
+            {"vendor": "Apache Software Foundation", "product": "Apache HTTP Server", "defaultStatus": "unaffected", "versions": [
+                {"status": "affected", "version": "2.4.17", "lessThanOrEqual": "2.4.71", "versionType": "semver"},
+            ]},
+        ]}},
+    }
+    rows = list(cvelistv5._file_rows(doc))
+    cpe, intro, last = COLS.index("cpe23"), COLS.index("introduced"), COLS.index("last_affected")
+    assert [(r[intro], r[last]) for r in rows] == [("2.4.17", "2.4.71")]
+    assert {r[cpe] for r in rows} == {"cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"}

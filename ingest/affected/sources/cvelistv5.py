@@ -35,6 +35,9 @@ _CNA_CPE = {
     # JetBrains' CNA lists the IDEs by name with exact per-branch ranges (2026.2 < 2026.2.4, ...);
     # NVD analysis follows weeks later. Only the products glance detects are mapped.
     ("jetbrains", "pycharm"): "cpe:2.3:a:jetbrains:pycharm:*:*:*:*:*:*:*:*",
+    # The Apache CNA gives the exact range (e.g. 2.4.17 through 2.4.71) the day the CVE is published; NVD adds its
+    # CPE configuration days or weeks later. Until then the binary-walk (L2) Apache would not match at all.
+    ("apache software foundation", "apache http server"): "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
 }
 
 _VT = {"semver": "semver", "maven": "maven", "rpm": "rpm",
