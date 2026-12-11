@@ -8,6 +8,7 @@ A component is a purl (glance's output) with a version, optionally a release:
     pkg:deb/ubuntu/curl@7.81.0-1?distro=jammy    → deb, release=jammy
     pkg:pypi/django@2.0                          → ecosystem pypi, no release
 """
+import functools
 import os
 import re
 from urllib.parse import unquote
@@ -107,6 +108,7 @@ _DISTRO_CODENAME = {
 _UBUNTU_CODENAMES = {v for k, v in _DISTRO_CODENAME.items() if k.startswith("ubuntu-")}
 
 
+@functools.lru_cache(maxsize=200_000)
 def _v(scheme, s):
     # Parse with the scheme's OWN class only — no GenericVersion cross-fallback. The fallback let a
     # non-version value (e.g. an OSV "GIT" commit hash stored in `fixed`) parse as GenericVersion,

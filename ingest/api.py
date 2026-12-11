@@ -24,16 +24,23 @@ Run: `vdb api` (or `python -m ingest.api`); listens on $API_PORT (default 8770).
 """
 import base64
 import datetime
+import gzip
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
+import select
+import socket
+import sys
 import threading
 import time
+from concurrent.futures.process import BrokenProcessPool
+from logging.handlers import TimedRotatingFileHandler
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from ingest import match_cache, match_jobs, watch
+from ingest import match_cache, match_jobs, match_pool, watch
 from ingest.component_map import mapped_identities
 from ingest.core.cveid import normalize
 from ingest.core.db import get_conn
@@ -118,7 +125,61 @@ def _cve_state(cve: str, entry: dict) -> dict:
     return {"id": cve, "status": "not_affected", "fixed": None, "fix_kb": None}
 
 
-def _bulk_match(components: list, host=None, positions=None, cve=None) -> list:
+_LOG, _LOG_LOCK = None, threading.Lock()
+
+
+def _log(message: str) -> None:
+    """Request log (sizes and durations, never content): a file, rotated at midnight UTC, one old day kept."""
+    global _LOG
+    with _LOG_LOCK:
+        if _LOG is None:
+            logger = logging.getLogger("vdb.match")
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
+            try:
+                handler = TimedRotatingFileHandler(os.environ.get("MATCH_LOG_FILE", "/tmp/vdb-match.log"),
+                                                   when="midnight", backupCount=1, utc=True, encoding="utf-8")
+            except OSError:
+                handler = logging.StreamHandler(sys.stdout)
+            formatter = logging.Formatter("%(asctime)sZ %(message)s")
+            formatter.converter = time.gmtime
+            handler.setFormatter(formatter)
+            logger.addHandler(handler)
+            _LOG = logger
+    _LOG.info(message)
+
+
+class _ClientGone(Exception):
+    """The caller closed the connection: nobody is waiting for this answer any more."""
+
+
+def _client_gone(sock) -> bool:
+    """True when the peer has closed the connection. Only valid after the request body was read:
+    a readable socket then means end of stream (or a further request, which is left unread)."""
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable) and not sock.recv(1, socket.MSG_PEEK)
+    except OSError:
+        return True
+
+
+def _match_any(components: list, host=None, positions=None, cve=None, gone=None) -> list:
+    """Large batches on several cores, small ones in this process. Only for HTTP requests: the job
+    workers are daemon processes already running side by side and call _bulk_match directly."""
+    if match_pool.usable(components):
+        try:
+            results, done = match_pool.run(components, {"host": host, "cve": cve}, gone, positions)
+        except BrokenProcessPool:
+            _log("match: a worker process died, computing in one process")
+        else:
+            if results is None:
+                _log(f"match aborted: client gone after {done} of {len(components)} components")
+                raise _ClientGone
+            return results
+    return _bulk_match(components, host, positions, cve=cve, gone=gone)
+
+
+def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None) -> list:
     """Match a batch; identical (ident, version, release) tuples are computed once. With `cve` every result also says
     what that CVE means for the component (field `cve`); everything else in the answer is the same as without it."""
     conn = get_conn()
@@ -134,6 +195,9 @@ def _bulk_match(components: list, host=None, positions=None, cve=None) -> list:
         request_host = dict(host) if isinstance(host, dict) else {}
         cur_pos = None
         for pos, c in enumerate(components):
+            if gone and gone():
+                _log(f"match aborted: client gone after {pos} of {len(components)} components")
+                raise _ClientGone
             if positions is not None:   # results added since the last turn belong to the previous input
                 positions.extend([cur_pos] * (len(results) - len(positions)))
             cur_pos = pos
@@ -319,11 +383,11 @@ def _bulk_match(components: list, host=None, positions=None, cve=None) -> list:
 _NO_CACHE_FIELDS = ("release", "servicing_track", "repository_version")
 
 
-def _bulk_match_cached(components: list, host=None, positions=None) -> list:
+def _bulk_match_cached(components: list, host=None, positions=None, compute=None) -> list:
     """_bulk_match with the shared result cache in front: known components are answered from it, only
     the rest is computed (and then stored). Same rows, same order, same `positions` contract."""
     if host or not match_cache.enabled() or not components:
-        return _bulk_match(components, host, positions)
+        return (compute or _bulk_match)(components, host, positions)
     n = len(components)
     keys = [None] * n
     for i, c in enumerate(components):
@@ -340,7 +404,7 @@ def _bulk_match_cached(components: list, host=None, positions=None) -> list:
     miss = [i for i in range(n) if i not in cached]
     by_miss, pos_m = {}, []
     if miss:
-        res_m = _bulk_match([components[i] for i in miss], None, pos_m)
+        res_m = (compute or _bulk_match)([components[i] for i in miss], None, pos_m)
         for p, r in zip(pos_m, res_m):
             by_miss.setdefault(miss[p], []).append(r)
     out, out_pos, store = [], [], {}
@@ -450,6 +514,11 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        # match answers are large and very repetitive; compress when the caller says it can read it
+        if len(body) > 1024 and "gzip" in self.headers.get("Accept-Encoding", ""):
+            body = gzip.compress(body, 5)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -539,10 +608,22 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(202, out)
         if self.path == "/match":
             cve = str(body.get("cve") or "").strip().upper()
-            if cve:      # not from the cache: the cached answers do not know which fixes are reached
-                res = _bulk_match(body.get("components") or [], body.get("host"), cve=cve)
-            else:
-                res = _bulk_match_cached(body.get("components") or [], body.get("host"))
+            components = body.get("components") or []
+            gone = lambda: _client_gone(self.connection)
+            started = time.monotonic()
+            try:
+                if cve:      # not from the cache: the cached answers do not know which fixes are reached
+                    res = _match_any(components, body.get("host"), cve=cve, gone=gone)
+                else:
+                    res = _bulk_match_cached(components, body.get("host"),
+                                             compute=lambda c, h, p: _match_any(c, h, p, gone=gone))
+            except _ClientGone:
+                self.close_connection = True
+                return
+            # size and duration only, never the content of the request
+            _log(f"match: {len(components)} components "
+                 f"({sum(1 for c in components if isinstance(c, dict) and c.get('cpe'))} with cpe) "
+                 f"in {time.monotonic() - started:.1f}s")
             self._json(200, {
                 "total": len(res),
                 "vulnerable": sum(1 for r in res if r["status"] == "vulnerable"),
