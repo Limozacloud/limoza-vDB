@@ -5,7 +5,6 @@ The GHSA importer already stored each advisory's affected packages in
 events like ``">=1.0.0 <2.0.0; >=3.0.0 <3.1.0"`` (``;`` separates ranges). We just
 project that into the affected table — no re-parsing of source files needed.
 """
-from urllib.parse import unquote
 
 from ingest.affected import row
 from ingest.affected import status as st
@@ -32,10 +31,10 @@ def _spans(ranges: str | None):
 
 
 def _eco_name(purl_base: str):
-    # pkg:pypi/django → ('pypi', 'django') ; pkg:npm/%40scope/x → ('npm', '@scope/x')
+    # pkg:pypi/django → ('pypi', 'django') ; pkg:npm/%40scope/x → ('npm', '%40scope/x'), decoded in row()
     body = purl_base[4:] if purl_base.startswith("pkg:") else purl_base
     eco, _, name = body.partition("/")
-    return eco or None, (unquote(name) or None)
+    return eco or None, (name or None)
 
 
 def _purl_base(purl: str) -> str:

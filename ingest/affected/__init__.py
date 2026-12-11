@@ -14,6 +14,8 @@ Each per-source extractor lives in ``ingest/affected/sources/`` and yields rows 
 :func:`row`; the orchestrator (:mod:`ingest.affected.run`) delete-scopes that source's
 slice (by ``origin``) and reinserts.
 """
+from urllib.parse import unquote
+
 from psycopg2.extras import execute_values
 
 # column order — shared by row() and flush()
@@ -25,8 +27,18 @@ COLS = (
 )
 
 
+# A purl writes reserved characters percent-encoded (`+` as `%2B`). A name or version taken out of one
+# is stored decoded, so it compares with what a host reports. Done here, once, for every extractor.
+_FROM_PURL = ("package", "fixed", "introduced", "last_affected")
+
+
 def row(**kw) -> tuple:
     """Build an affected-row tuple from keyword fields (missing → NULL)."""
+    if kw.get("coord") == "purl":
+        for field in _FROM_PURL:
+            value = kw.get(field)
+            if isinstance(value, str) and "%" in value:
+                kw[field] = unquote(value)
     return tuple(kw.get(c) for c in COLS)
 
 
