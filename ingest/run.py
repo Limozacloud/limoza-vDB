@@ -3,7 +3,8 @@
   python -m ingest.run schema                  apply schema.sql
   python -m ingest.run sync   [target...]      download source data (default: all)
   python -m ingest.run ingest [target...]      write downloaded data into the DB
-  python -m ingest.run daily                   full pipeline: schema → sync → ingest → affected → hasura-init
+  python -m ingest.run daily                   full pipeline: schema → sync → ingest → affected → match-warm → hasura-init
+  python -m ingest.run match-warm              compute the stored /match answers the new data made out of date
   python -m ingest.run add-cve CVE-… [--scoring]  load single new CVEs now (record + cvelistv5 affected rows)
   python -m ingest.run watch  [--loop]        collect new CVEs worth a look (GET /watch)
   python -m ingest.run api                     serve the REST API (POST /match · POST /lve · /healthz)
@@ -105,6 +106,9 @@ def main(argv: list[str]) -> int:
     if cmd == "daily":
         return _daily()
 
+    if cmd == "match-warm":
+        return _match_warm()
+
     if cmd == "watch":
         from ingest.watch import main as watch_main
         return watch_main(argv[1:])
@@ -158,7 +162,7 @@ def main(argv: list[str]) -> int:
 
 
 def _daily() -> int:
-    """Full pipeline (the scheduler's job): schema → sync → ingest → affected → hasura-init.
+    """Full pipeline (the scheduler's job): schema → sync → ingest → affected → match-warm → hasura-init.
 
     Runs every phase regardless of per-source sync/ingest failures (those are isolated and
     logged in sync_log); a hard failure in schema / affected / hasura-init propagates. This
@@ -173,8 +177,35 @@ def _daily() -> int:
     main(["ingest"])
     print("== daily: affected ==", flush=True)
     _affected()
+    print("== daily: match-warm ==", flush=True)
+    _match_warm()
     print("== daily: hasura-init ==", flush=True)
     return _hasura_init()
+
+
+def _match_warm() -> int:
+    """Compute the stored /match answers again that the new data made out of date. Never fails the daily
+    run: an answer that is not computed here is computed when it is asked for."""
+    from ingest import match_cache
+    from ingest.core.db import get_conn, log_run
+
+    if not match_cache.enabled():
+        print("  match-warm: store is switched off")
+        return 0
+    started = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        out = match_cache.warm(log=lambda text: print(text, flush=True))
+        status, items = "success", out["computed"]
+        message = "%(computed)s computed · %(removed)s removed · %(dropped)s dropped" % out
+    except Exception as e:
+        status, items, message = "failed", None, f"{type(e).__name__}: {e}"
+        print(f"  ✗ match-warm failed: {message}")
+    conn = get_conn()
+    try:
+        log_run(conn, "match_result", "ingest", status, items=items, message=message, started_at=started)
+    finally:
+        conn.close()
+    return 0 if status == "success" else 1
 
 
 def _log_sync(conn, source, result, started, log_run) -> None:

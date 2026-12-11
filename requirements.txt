@@ -6,4 +6,3 @@ PyJWT
 jmespath
 jsonschema
 univers
-redis

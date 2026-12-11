@@ -663,6 +663,24 @@ CREATE TABLE IF NOT EXISTS match_job_chunk (
 );
 CREATE INDEX IF NOT EXISTS idx_match_job_chunk_queued ON match_job_chunk (job_id, chunk_no) WHERE status = 'queued';
 
+-- ── stored /match answers (ingest/match_cache.py) ───────────────────────────
+-- One row per component the callers ask for. Served while data_version is the current one, computed
+-- again by `vdb match-warm` after the daily import. result is TEXT, not JSONB: the answer goes out
+-- exactly as it was computed, key order included.
+CREATE TABLE IF NOT EXISTS match_result (
+    key          TEXT PRIMARY KEY,                     -- sha1(identifier NUL version)
+    component    TEXT NOT NULL,                        -- the component as sent (JSON), to compute it again
+    data_version TEXT NOT NULL,
+    result       TEXT NOT NULL,                        -- the result row of /match (JSON)
+    computed_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_asked   DATE NOT NULL DEFAULT current_date
+);
+-- counts the changes made through the API (/add-cve, /lve, /curation); part of the data version
+CREATE TABLE IF NOT EXISTS match_epoch (
+    id  INTEGER PRIMARY KEY CHECK (id = 1),
+    n   BIGINT NOT NULL
+);
+
 -- ── CVE watcher (ingest/watch.py, GET /watch) ───────────────────────────────
 CREATE TABLE IF NOT EXISTS watch_cve (
     cve_id       TEXT PRIMARY KEY,

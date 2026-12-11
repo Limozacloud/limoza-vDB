@@ -383,9 +383,10 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
 _NO_CACHE_FIELDS = ("release", "servicing_track", "repository_version")
 
 
-def _bulk_match_cached(components: list, host=None, positions=None, compute=None) -> list:
+def _bulk_match_cached(components: list, host=None, positions=None, compute=None, asked=True) -> list:
     """_bulk_match with the shared result cache in front: known components are answered from it, only
-    the rest is computed (and then stored). Same rows, same order, same `positions` contract."""
+    the rest is computed (and then stored). Same rows, same order, same `positions` contract.
+    `asked=False` is the nightly recomputation: it does not count as a caller asking for the component."""
     if host or not match_cache.enabled() or not components:
         return (compute or _bulk_match)(components, host, positions)
     n = len(components)
@@ -398,7 +399,7 @@ def _bulk_match_cached(components: list, host=None, positions=None, compute=None
                 keys[i] = match_cache.make_key(ident, c.get("version") or "")
     idx = [i for i in range(n) if keys[i]]
     cached = {}
-    for i, row in zip(idx, match_cache.mget([keys[i] for i in idx])):
+    for i, row in zip(idx, match_cache.mget([keys[i] for i in idx], asked)):
         if row is not None:
             cached[i] = row
     miss = [i for i in range(n) if i not in cached]
@@ -414,7 +415,7 @@ def _bulk_match_cached(components: list, host=None, positions=None, compute=None
             out.append(r)
             out_pos.append(i)
         if i not in cached and keys[i] and len(rows) == 1 and rows[0].get("status") in ("vulnerable", "compliant"):
-            store[keys[i]] = rows[0]
+            store[keys[i]] = (components[i], rows[0])
     match_cache.mset(store)
     if positions is not None:
         positions.extend(out_pos)

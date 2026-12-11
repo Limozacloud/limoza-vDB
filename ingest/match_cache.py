@@ -1,46 +1,57 @@
-"""Shared result cache for the matcher (Redis).
+"""Result store for the matcher (Postgres table match_result).
 
 Key   = sha1(identifier + NUL + version)  — the identifier is the purl (or cpe) exactly as sent, with
-        all its qualifiers / cpe fields, so it carries everything the matcher uses; plus the DATA
-        VERSION, so a data change invalidates every entry at once (the keys simply stop matching).
-Value = the result row the API returns for that component.
-Data version = latest run of the  step (the matcher reads only , rebuilt by atomic swaps;
-        a failed run counts too), number of curations / lve / cve rows, and a counter
-        that /add-cve, /lve and /curation bump. TTL (MATCH_CACHE_TTL_HOURS, default 24) is only a
-        safety net against stale keys piling up; entries are never served across a data change.
+        all its qualifiers / cpe fields, so it carries everything the matcher uses.
+Row   = the component as sent, the result row the API returns for it, and the DATA VERSION it was
+        computed with. A row is served only while its data version is the current one; after a data
+        change it is computed again on the next request, or ahead of it by `vdb match-warm`, the last
+        step of the daily run.
+Data version = latest run of the affected step, number of curations / lve / cve rows, a counter that
+        /add-cve, /lve and /curation bump, and the matcher itself (its code, its table of name
+        mappings, its switches), so a new matcher never serves the answers of the old one.
+A row nobody asked for in MATCH_CACHE_KEEP_DAYS (default 30) is removed by `vdb match-warm`.
 
-Not cached: requests with a request-level `host`, components with release / servicing_track /
+Not stored: requests with a request-level `host`, components with release / servicing_track /
 repository_version, and answers that are not a plain vulnerable/compliant verdict.
-If Redis is unavailable every call degrades to "not cached" — matching still works.
+If the store cannot be read or written the call degrades to "not stored" — matching still works.
 """
 import hashlib
 import json
 import os
 import threading
 import time
+from pathlib import Path
+
+import psycopg2.extras
 
 from ingest.core.db import get_conn
 
-URL = os.environ.get("REDIS_URL", "")
-TTL = int(os.environ.get("MATCH_CACHE_TTL_HOURS", "24")) * 3600
+KEEP_DAYS = int(os.environ.get("MATCH_CACHE_KEEP_DAYS", "30"))
 _DV_SECONDS = 30                      # how long a process trusts its computed data version
+_COMPONENT_FIELDS = ("purl", "cpe", "version", "name", "path")      # what the matcher reads of a component
 _lock = threading.Lock()
-_client = {"pid": None, "r": None}
 _dv = {"t": 0.0, "v": ""}
+_code = {"v": ""}
 
 
 def enabled() -> bool:
-    return bool(URL)
+    return os.environ.get("MATCH_CACHE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-def _r():
-    """One redis client per process (the job workers are forked)."""
-    pid = os.getpid()
-    if _client["pid"] != pid:
-        import redis
-        _client["r"] = redis.Redis.from_url(URL, socket_timeout=2, socket_connect_timeout=2)
-        _client["pid"] = pid
-    return _client["r"]
+def _matcher_version() -> str:
+    """The matcher as it runs in this process: its code, its name mappings, its switches."""
+    if not _code["v"]:
+        root = Path(__file__).resolve().parent
+        files = sorted((root / "match").rglob("*.py")) + [root / "api.py", root / "component_map.py"]
+        files += sorted((root.parent / "config").glob("component_map*"))
+        h = hashlib.sha1()
+        for f in files:
+            if f.is_file():
+                h.update(f.name.encode() + b"\x00" + f.read_bytes())
+        for name in sorted(n for n in os.environ if n.startswith("MATCH_RHEL_")):
+            h.update(f"{name}={os.environ[name].strip().lower()}".encode())
+        _code["v"] = h.hexdigest()[:12]
+    return _code["v"]
 
 
 def data_version() -> str:
@@ -53,14 +64,12 @@ def data_version() -> str:
         with conn.cursor() as cur:
             cur.execute("""SELECT (SELECT coalesce(max(id), 0) FROM sync_log WHERE source = 'affected' AND phase = 'ingest'),
                                   (SELECT count(*) FROM curation), (SELECT count(*) FROM lve),
-                                  (SELECT count(*) FROM cve)""")
+                                  (SELECT count(*) FROM cve),
+                                  (SELECT coalesce(max(n), 0) FROM match_epoch)""")
             parts = list(cur.fetchone())
     finally:
         conn.close()
-    try:
-        parts.append(int(_r().get("vdb:epoch") or 0))
-    except Exception:
-        parts.append(-1)
+    parts.append(_matcher_version())
     v = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:12]
     with _lock:
         _dv.update(t=now, v=v)
@@ -68,9 +77,14 @@ def data_version() -> str:
 
 
 def bump() -> None:
-    """Data changed through this API (add-cve / lve / curation): invalidate everything."""
+    """Data changed through this API (add-cve / lve / curation): every stored answer is out of date."""
     try:
-        _r().incr("vdb:epoch")
+        conn = get_conn()
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute("INSERT INTO match_epoch (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = match_epoch.n + 1")
+        finally:
+            conn.close()
     except Exception:
         pass
     with _lock:
@@ -81,34 +95,48 @@ def make_key(ident: str, version: str) -> str:
     return hashlib.sha1((ident + "\x00" + version).encode()).hexdigest()
 
 
-def mget(keys: list) -> list:
-    """Cached rows (or None) for the given keys."""
+def mget(keys: list, asked: bool = True) -> list:
+    """Stored rows (or None) for the given keys. `asked` notes that a caller wanted them today."""
     if not keys:
         return []
     try:
         dv = data_version()
-        out = []
-        r = _r()
-        for i in range(0, len(keys), 2000):
-            vals = r.mget(["m:%s:%s" % (dv, k) for k in keys[i:i + 2000]])
-            out += [json.loads(x) if x else None for x in vals]
-        hits = sum(1 for x in out if x is not None)
-        r.incrby("vdb:stat:hits", hits)
-        r.incrby("vdb:stat:misses", len(out) - hits)
-        return out
+        conn = get_conn()
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT key, result FROM match_result WHERE key = ANY(%s) AND data_version = %s", (keys, dv))
+                found = {k: json.loads(v) for k, v in cur.fetchall()}
+                if asked:           # once a day per row; SKIP LOCKED: two requests never wait on each other
+                    cur.execute("""UPDATE match_result SET last_asked = current_date WHERE key IN (
+                                       SELECT key FROM match_result WHERE key = ANY(%s) AND last_asked < current_date
+                                       FOR UPDATE SKIP LOCKED)""", (keys,))
+        finally:
+            conn.close()
+        return [found.get(k) for k in keys]
     except Exception:
         return [None] * len(keys)
 
 
 def mset(items: dict) -> None:
+    """Store {key: (component, result row)} under the current data version."""
     if not items:
         return
     try:
         dv = data_version()
-        pipe = _r().pipeline(transaction=False)
-        for k, row in items.items():
-            pipe.set("m:%s:%s" % (dv, k), json.dumps(row), ex=TTL)
-        pipe.execute()
+        rows = []
+        for k in sorted(items):         # one order for every writer, so two of them cannot block each other
+            component, row = items[k]
+            kept = {f: component[f] for f in _COMPONENT_FIELDS if component.get(f)}
+            rows.append((k, json.dumps(kept), dv, json.dumps(row)))
+        conn = get_conn()
+        try:
+            with conn, conn.cursor() as cur:
+                psycopg2.extras.execute_values(cur, """
+                    INSERT INTO match_result (key, component, data_version, result) VALUES %s
+                    ON CONFLICT (key) DO UPDATE SET component = EXCLUDED.component, data_version = EXCLUDED.data_version,
+                        result = EXCLUDED.result, computed_at = now()""", rows, page_size=200)
+        finally:
+            conn.close()
     except Exception:
         pass
 
@@ -117,11 +145,60 @@ def stats() -> dict:
     out = {"enabled": enabled()}
     if enabled():
         try:
-            r = _r()
-            h, m = int(r.get("vdb:stat:hits") or 0), int(r.get("vdb:stat:misses") or 0)
-            out.update(data_version=data_version(), entries=r.dbsize(), hits=h, misses=m,
-                       hit_rate=round(h / (h + m), 3) if h + m else None,
-                       memory=r.info("memory").get("used_memory_human"), ttl_hours=TTL // 3600)
+            dv = data_version()
+            conn = get_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("""SELECT count(*), count(*) FILTER (WHERE data_version = %s), min(computed_at), max(computed_at),
+                                          pg_size_pretty(pg_total_relation_size('match_result')) FROM match_result""", (dv,))
+                    entries, current, oldest, newest, size = cur.fetchone()
+            finally:
+                conn.close()
+            out.update(data_version=dv, entries=entries, current=current, size=size, keep_days=KEEP_DAYS,
+                       oldest=oldest.isoformat() if oldest else None, newest=newest.isoformat() if newest else None)
         except Exception as e:
             out["error"] = str(e)[:200]
     return out
+
+
+def _warm_chunk(components: list) -> None:
+    from ingest import api              # imported in the worker process
+    api._bulk_match_cached(components, asked=False)
+
+
+def warm(workers: int = 0, chunk: int = 50, log=print) -> dict:
+    """Compute every stored component whose answer is out of date, and drop what nobody asks for any more.
+    Runs after the daily import, so the callers find their answers instead of waiting for them."""
+    import multiprocessing
+    workers = workers or int(os.environ.get("MATCH_WARM_WORKERS") or min(8, os.cpu_count() or 1))
+    dv = data_version()
+    conn = get_conn()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM match_result WHERE last_asked < current_date - %s", (KEEP_DAYS,))
+            dropped = cur.rowcount
+            cur.execute("SELECT key, component FROM match_result WHERE data_version <> %s ORDER BY key", (dv,))
+            stale = cur.fetchall()
+    finally:
+        conn.close()
+    log(f"  match-warm: {len(stale):,} answers out of date, {dropped:,} dropped (not asked for in {KEEP_DAYS} days), "
+        f"{workers} processes")
+    parts = [[json.loads(c) for _, c in stale[i:i + chunk]] for i in range(0, len(stale), chunk)]
+    started, done = time.monotonic(), 0
+    if parts:
+        with multiprocessing.get_context("spawn").Pool(workers) as pool:
+            for n, _ in enumerate(pool.imap_unordered(_warm_chunk, parts), 1):
+                done = min(n * chunk, len(stale))
+                if n % 500 == 0:
+                    log(f"  match-warm: {done:,} of {len(stale):,} in {time.monotonic() - started:.0f}s")
+    conn = get_conn()
+    try:
+        with conn, conn.cursor() as cur:
+            # what still carries the old version got no plain verdict this time (or is no longer reported)
+            cur.execute("DELETE FROM match_result WHERE key = ANY(%s) AND data_version <> %s", ([k for k, _ in stale], dv))
+            gone = cur.rowcount
+    finally:
+        conn.close()
+    seconds = time.monotonic() - started
+    log(f"  match-warm: {len(stale) - gone:,} computed, {gone:,} removed (no plain verdict any more) in {seconds:.0f}s")
+    return {"stale": len(stale), "computed": len(stale) - gone, "removed": gone, "dropped": dropped, "seconds": int(seconds)}
