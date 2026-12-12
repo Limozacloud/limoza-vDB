@@ -12,7 +12,11 @@ Data version = latest run of the affected step, number of curations / lve / cve 
 A row nobody asked for in MATCH_CACHE_KEEP_DAYS (default 30) is removed by `vdb match-warm`.
 
 Not stored: requests with a request-level `host`, components with release / servicing_track /
-repository_version, and answers that are not a plain vulnerable/compliant verdict.
+repository_version, and components the matcher answers with no row or with several.
+
+What the VDB cannot assess is in the same table: status = 'unknown', with the reason, the package name
+and, for a build that is not the distribution's own, its vendor (the `vendor` qualifier glance sets):
+    SELECT vendor, count(*) FROM match_result WHERE status = 'unknown' GROUP BY 1 ORDER BY 2 DESC;
 If the store cannot be read or written the call degrades to "not stored" — matching still works.
 """
 import hashlib
@@ -21,6 +25,7 @@ import os
 import threading
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 import psycopg2.extras
 
@@ -91,6 +96,26 @@ def bump() -> None:
         _dv.update(t=0.0, v="")
 
 
+def _package_vendor(component: dict) -> tuple:
+    """(package, vendor) of a component as sent: the name as the host knows it, and who built it when
+    that is not the distribution (rpm `vendor` qualifier). For a cpe the name is vendor:product."""
+    purl, cpe = component.get("purl") or "", component.get("cpe") or ""
+    if purl.startswith("pkg:") and not purl.startswith("pkg:generic/"):
+        body, _, qs = purl[4:].partition("?")
+        at = body.rfind("@")
+        if at > body.rfind("/"):
+            body = body[:at]
+        name = "/".join(body.split("/")[1:]) if body.startswith(("rpm/", "deb/", "apk/")) else body.partition("/")[2]
+        if body.startswith(("rpm/", "deb/", "apk/")):
+            name = name.partition("/")[2] or name           # without the distribution namespace
+        vendor = next((kv[7:] for kv in qs.split("&") if kv.startswith("vendor=")), "")
+        return unquote(name) or None, unquote(vendor) or None
+    parts = (cpe or purl).split(":")
+    if len(parts) > 4 and parts[0].lower() == "cpe":
+        return f"{parts[3]}:{parts[4]}", None
+    return None, None
+
+
 def make_key(ident: str, version: str) -> str:
     return hashlib.sha1((ident + "\x00" + version).encode()).hexdigest()
 
@@ -127,14 +152,16 @@ def mset(items: dict) -> None:
         for k in sorted(items):         # one order for every writer, so two of them cannot block each other
             component, row = items[k]
             kept = {f: component[f] for f in _COMPONENT_FIELDS if component.get(f)}
-            rows.append((k, json.dumps(kept), dv, json.dumps(row)))
+            package, vendor = _package_vendor(kept)
+            rows.append((k, json.dumps(kept), dv, json.dumps(row), row.get("status"), row.get("reason"), package, vendor))
         conn = get_conn()
         try:
             with conn, conn.cursor() as cur:
                 psycopg2.extras.execute_values(cur, """
-                    INSERT INTO match_result (key, component, data_version, result) VALUES %s
+                    INSERT INTO match_result (key, component, data_version, result, status, reason, package, vendor) VALUES %s
                     ON CONFLICT (key) DO UPDATE SET component = EXCLUDED.component, data_version = EXCLUDED.data_version,
-                        result = EXCLUDED.result, computed_at = now()""", rows, page_size=200)
+                        result = EXCLUDED.result, status = EXCLUDED.status, reason = EXCLUDED.reason,
+                        package = EXCLUDED.package, vendor = EXCLUDED.vendor, computed_at = now()""", rows, page_size=200)
         finally:
             conn.close()
     except Exception:
@@ -150,11 +177,12 @@ def stats() -> dict:
             try:
                 with conn.cursor() as cur:
                     cur.execute("""SELECT count(*), count(*) FILTER (WHERE data_version = %s), min(computed_at), max(computed_at),
-                                          pg_size_pretty(pg_total_relation_size('match_result')) FROM match_result""", (dv,))
-                    entries, current, oldest, newest, size = cur.fetchone()
+                                          pg_size_pretty(pg_total_relation_size('match_result')),
+                                          count(*) FILTER (WHERE status = 'unknown') FROM match_result""", (dv,))
+                    entries, current, oldest, newest, size, unknown = cur.fetchone()
             finally:
                 conn.close()
-            out.update(data_version=dv, entries=entries, current=current, size=size, keep_days=KEEP_DAYS,
+            out.update(data_version=dv, entries=entries, current=current, unknown=unknown, size=size, keep_days=KEEP_DAYS,
                        oldest=oldest.isoformat() if oldest else None, newest=newest.isoformat() if newest else None)
         except Exception as e:
             out["error"] = str(e)[:200]
@@ -194,11 +222,11 @@ def warm(workers: int = 0, chunk: int = 50, log=print) -> dict:
     conn = get_conn()
     try:
         with conn, conn.cursor() as cur:
-            # what still carries the old version got no plain verdict this time (or is no longer reported)
+            # what still carries the old version got no single answer this time (or is no longer reported)
             cur.execute("DELETE FROM match_result WHERE key = ANY(%s) AND data_version <> %s", ([k for k, _ in stale], dv))
             gone = cur.rowcount
     finally:
         conn.close()
     seconds = time.monotonic() - started
-    log(f"  match-warm: {len(stale) - gone:,} computed, {gone:,} removed (no plain verdict any more) in {seconds:.0f}s")
+    log(f"  match-warm: {len(stale) - gone:,} computed, {gone:,} removed (no single answer any more) in {seconds:.0f}s")
     return {"stale": len(stale), "computed": len(stale) - gone, "removed": gone, "dropped": dropped, "seconds": int(seconds)}

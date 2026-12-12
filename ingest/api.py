@@ -381,6 +381,9 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
 
 
 _NO_CACHE_FIELDS = ("release", "servicing_track", "repository_version")
+# "unknown" is stored too: it is as much a result of the data as a verdict, and the stored rows are the
+# list of what the VDB cannot assess yet (match_result WHERE status = 'unknown').
+_STORED_STATUS = ("vulnerable", "compliant", "unknown")
 
 
 def _bulk_match_cached(components: list, host=None, positions=None, compute=None, asked=True) -> list:
@@ -414,7 +417,7 @@ def _bulk_match_cached(components: list, host=None, positions=None, compute=None
         for r in rows:
             out.append(r)
             out_pos.append(i)
-        if i not in cached and keys[i] and len(rows) == 1 and rows[0].get("status") in ("vulnerable", "compliant"):
+        if i not in cached and keys[i] and len(rows) == 1 and rows[0].get("status") in _STORED_STATUS:
             store[keys[i]] = (components[i], rows[0])
     match_cache.mset(store)
     if positions is not None:

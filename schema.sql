@@ -667,14 +667,21 @@ CREATE INDEX IF NOT EXISTS idx_match_job_chunk_queued ON match_job_chunk (job_id
 -- One row per component the callers ask for. Served while data_version is the current one, computed
 -- again by `vdb match-warm` after the daily import. result is TEXT, not JSONB: the answer goes out
 -- exactly as it was computed, key order included.
+-- status = 'unknown' is the list of what the VDB cannot assess yet; reason says why, vendor who built
+-- the package when it is not the distribution's own (a source to connect, or a name to map).
 CREATE TABLE IF NOT EXISTS match_result (
     key          TEXT PRIMARY KEY,                     -- sha1(identifier NUL version)
     component    TEXT NOT NULL,                        -- the component as sent (JSON), to compute it again
     data_version TEXT NOT NULL,
     result       TEXT NOT NULL,                        -- the result row of /match (JSON)
     computed_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    last_asked   DATE NOT NULL DEFAULT current_date
+    last_asked   DATE NOT NULL DEFAULT current_date,
+    status       TEXT,                                 -- vulnerable | compliant | unknown
+    reason       TEXT,                                 -- why unknown, e.g. third_party_build
+    package      TEXT,                                 -- name as the host reports it (cpe: vendor:product)
+    vendor       TEXT                                  -- builder of a package that is not the distribution's own
 );
+CREATE INDEX IF NOT EXISTS idx_match_result_unknown ON match_result (vendor, package) WHERE status = 'unknown';
 -- counts the changes made through the API (/add-cve, /lve, /curation); part of the data version
 CREATE TABLE IF NOT EXISTS match_epoch (
     id  INTEGER PRIMARY KEY CHECK (id = 1),
