@@ -4,7 +4,6 @@ Threads do not help here (one Python process uses one core), so the batch is cut
 that worker processes compute. Components are independent of each other, so the chunk answers put
 together in input order are the same as the answer of a single pass.
 """
-import json
 import multiprocessing
 import os
 import threading
@@ -57,8 +56,9 @@ def usable(components) -> bool:
 
 
 def run(components, kwargs, gone=None, positions=None):
-    """Like _run, but identical components are matched once, also when they would fall into different chunks."""
-    keys = [json.dumps(c, sort_keys=True, default=str) for c in components]
+    """Like _run, but components that ask the same are matched once, also when they would fall into different chunks."""
+    from ingest import api
+    keys = [api.question_key(c) for c in components]
     first = {}
     for key, component in zip(keys, components):
         first.setdefault(key, component)

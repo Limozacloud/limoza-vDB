@@ -87,6 +87,8 @@ def add_many(ids: list[str], fetch=fetch_record) -> list[dict]:
                 out.append({"cve_id": cid, "error": f"{type(e).__name__}: {e}"})
     finally:
         conn.close()
+    from ingest import match_cache
+    match_cache.bump()                 # also from the command line: stored match answers no longer hold
     return out
 
 

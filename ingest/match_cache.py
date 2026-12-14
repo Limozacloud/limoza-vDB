@@ -84,8 +84,14 @@ def data_version(fresh: bool = False) -> str:
     parts.append(_matcher_version())
     v = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:12]
     with _lock:
-        _dv.update(t=now, v=v)
+        _dv.update(t=now, v=v, epoch=parts[5])
     return v
+
+
+def _changed_elsewhere(cur) -> bool:
+    """True when another process changed data through the API since this one computed its version."""
+    cur.execute("SELECT coalesce(max(n), 0) FROM match_epoch")
+    return cur.fetchone()[0] != _dv.get("epoch")
 
 
 def data_version_or_none() -> str | None:
@@ -144,10 +150,10 @@ def mget(keys: list, asked: bool = True) -> list:
     if not keys:
         return []
     try:
-        dv = data_version()
         conn = get_conn()
         try:
             with conn, conn.cursor() as cur:
+                dv = data_version(fresh=_changed_elsewhere(cur))
                 cur.execute("SELECT key, result FROM match_result WHERE key = ANY(%s) AND data_version = %s", (keys, dv))
                 found = {k: json.loads(v) for k, v in cur.fetchall()}
                 if asked:           # once a day per row; SKIP LOCKED: two requests never wait on each other
@@ -162,14 +168,14 @@ def mget(keys: list, asked: bool = True) -> list:
         return [None] * len(keys)
 
 
-def mset(items: dict, computed_with: str | None = None) -> None:
+def mset(items: dict, computed_with: str | None) -> None:
     """Store {key: (component, result row)}. `computed_with` is the data version read before the answers
     were computed: if the data has changed since, they are dropped instead of being labelled as current."""
-    if not items:
+    if not items or computed_with is None:
         return
     try:
         dv = data_version(fresh=True)
-        if computed_with is not None and dv != computed_with:
+        if dv != computed_with:
             return
         rows = []
         for k in sorted(items):         # one order for every writer, so two of them cannot block each other

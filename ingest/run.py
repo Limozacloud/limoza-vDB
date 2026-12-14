@@ -273,6 +273,11 @@ def _affected(targets=None) -> int:
         after = _table_total(conn, "affected")
         log_run(conn, "affected", "ingest", "success", count_before=before,
                 count_after=after, message=f"{after:,} total", started_at=started)
+    except Exception as e:
+        # the sources swapped before the failure are live: record the run, so stored match answers expire
+        conn.rollback()
+        log_run(conn, "affected", "ingest", "failed", message=f"{type(e).__name__}: {e}", started_at=started)
+        raise
     finally:
         conn.close()
     return 0

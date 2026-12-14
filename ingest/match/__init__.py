@@ -37,6 +37,7 @@ _SKIP = {"not_affected", "under_investigation", "unknown", "wont_fix"}
 # "deferred", which already map to wont_fix. Matched against affected.status_raw (Red Hat/clones).
 _SKIP_RAW = {"Fix deferred"}
 _DIST = re.compile(r"\.el(\d+(?:_\d+)?)")
+_ORACLE_REBUILD = re.compile(r"(-\d+)\.0\.\d+(?=\.el)")     # 6.0.1.el7_9.1: Oracle's own build of Red Hat's 6.el7_9.1
 
 # Central switch — RHEL family only. OFF by default: a RHEL host is scoped strictly to the minor
 # line(s) it reports (its own dist tag + the OS minor from distro=), which is correct for an
@@ -1163,7 +1164,10 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
         if hits:
             findings[cid] = hits
         elif met and patched is not None:
-            patched[cid] = met[-1]
+            if _platform_unconfirmed(version, rows, normalizer, fam == "sql_server", servicing_track, met_line):
+                patched.setdefault(cid, (None, None))        # neither patched nor open: unknown
+            else:
+                patched[cid] = met[-1]
     return findings
 
 
@@ -1185,6 +1189,20 @@ def _uncertified(version, rows, normalizer, preserve_fixes, servicing_track, met
     for group in ([sure] if sure else [[r] for r in unsure]):
         hits += _cpe_verdict(version, group, normalizer, preserve_fixes, servicing_track, met_line=met_line)
     return hits
+
+
+def _platform_unconfirmed(version, rows, normalizer, preserve_fixes, servicing_track, met_line):
+    """True when only the exemption for an exact fix build keeps a CVE closed although the platform of
+    that build (Windows product, .NET family) is unknown and another candidate fix is not reached."""
+    def certain(row):
+        return row[-1].get("state", "applicable") == "applicable"
+
+    exact = [r for r in rows if r[2] == version]
+    platform = {"windows_product", "dotnet_framework_product"}
+    if not exact or any(certain(r) or not platform & set(r[-1].get("unresolved", ())) for r in exact):
+        return False
+    return any(_cpe_verdict(version, [r], normalizer, preserve_fixes, servicing_track, met_line=met_line)
+               for r in rows if not certain(r))
 
 
 def is_third_party_build(purl):
@@ -1333,7 +1351,8 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     tag = _DIST.search(version or "") if ptype == "rpm" and not suse else None
     own_line = f"el{tag.group(1)}" if tag and "_" in tag.group(1) else None
     own_met, own_open = {}, set()             # cve_id -> highest own-line fix reached / cve_ids with one not reached
-    own_src = {}                              # cve_id -> the sources whose own-line fix is reached
+    ora_met, ora_open = set(), set()          # the same for the fixes Oracle names itself
+    ruled = {}                                # cve_id -> open hits a curation rule shaped: never settled away
     findings = {}
     for cid, src, rel_row, intro, fixed, last, scheme, status, sraw, mstream in rows:
         if sraw in _SKIP_RAW:            # deprioritised vendor fix-state (Red Hat "Fix deferred")
@@ -1360,26 +1379,40 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
             continue                                              # suppressed by a curation rule
         if ctx["status"] == "affected" and ctx["fixed"] is None and cid in not_affected:
             continue                     # VEX not_affected overrides the co-rebuild "affected"
-        if own_line and rel_row == own_line and ctx["fixed"] and ctx["status"] not in _SKIP:
-            if not meets_fix(scheme, version, ctx["fixed"]):
-                own_open.add(cid)
+        # the minor line a row belongs to: named by its fix (Oracle files its own el9_N fixes under "el9"), else by its release
+        fix_tag = _DIST.search(ctx["fixed"] or "")
+        line = f"el{fix_tag.group(1)}" if fix_tag and "_" in fix_tag.group(1) else rel_row
+        if own_line and line == own_line and ctx["fixed"] and ctx["status"] not in _SKIP:
+            # Oracle files its own fixes under the major release (inherited Red Hat rows under the minor one). It
+            # names several builds for one CVE, so reaching one of them is enough, and a host running Red Hat's
+            # build (no .0.N) has what Oracle's rebuild of that build contains.
+            oracle = src == "oracle" and "_" not in (rel_row or "")
+            wanted = ctx["fixed"]
+            if oracle and not _ORACLE_REBUILD.search(version):
+                wanted = _ORACLE_REBUILD.sub(r"\1", wanted)
+            if not meets_fix(scheme, version, wanted):
+                (ora_open if oracle else own_open).add(cid)
             else:
-                own_src.setdefault(cid, set()).add(src)
+                if oracle:
+                    ora_met.add(cid)
                 if cid not in own_met or _v(scheme, ctx["fixed"]) > _v(scheme, own_met[cid][0]):
                     own_met[cid] = (ctx["fixed"], scheme)
+        elif (own_line and src == "oracle" and "_" not in (rel_row or "") and "_" in line and ctx["fixed"]
+              and ctx["status"] not in _SKIP and meets_fix(scheme, version, ctx["fixed"])):
+            ora_met.add(cid)                  # an Oracle build of an earlier line is reached: it counts as well
         if is_vulnerable(scheme, version, ctx["introduced"], ctx["fixed"], ctx["last_affected"], ctx["status"]):
-            findings.setdefault(cid, []).append((src, ctx["status"], ctx["fixed"], None, scheme))
+            hit = (src, ctx["status"], ctx["fixed"], None, scheme)
+            findings.setdefault(cid, []).append(hit)
+            if (ctx["status"], ctx["fixed"], ctx["introduced"], ctx["last_affected"]) != (status, fixed, intro, last):
+                ruled.setdefault(cid, []).append(hit)
         elif patched is not None and ctx["status"] not in _SKIP and meets_fix(scheme, version, ctx["fixed"]):
             # several lines can be reached (el8_4 … el8_10): name the highest, not whichever row came last
-            if cid not in patched or _v(scheme, ctx["fixed"]) > _v(scheme, patched[cid][0]):
+            if cid not in patched or patched[cid][0] is None or _v(scheme, ctx["fixed"]) > _v(scheme, patched[cid][0]):
                 patched[cid] = (ctx["fixed"], None)
     for cid, (fix, _) in own_met.items():
-        if cid not in own_open:
-            # only the same vendor's other minor lines are settled: an Oracle fix that is not reached
-            # stays open on a host that only reaches the Red Hat build
-            other = [hit for hit in findings.get(cid, []) if hit[0] not in own_src[cid]]
-            if other:
-                findings[cid] = other
+        if cid not in own_open and (cid not in ora_open or cid in ora_met):
+            if cid in ruled:                      # what a person ruled open stays open
+                findings[cid] = ruled[cid]
                 continue
             findings.pop(cid, None)
             if patched is not None:

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import unquote
 
 KINDS = {"cpe", "purl_name", "purl_base", "file"}
 MODES = {"fallback", "merge"}
@@ -101,7 +102,7 @@ def _purl_base(value: str) -> str:
 
 def _purl_version(value: str) -> str:
     last = value.split("?", 1)[0].rsplit("/", 1)[-1]
-    return last.split("@", 1)[1] if "@" in last else ""
+    return unquote(last.split("@", 1)[1]) if "@" in last else ""
 
 
 def _names(component: dict) -> set[str]:

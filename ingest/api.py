@@ -39,6 +39,7 @@ import time
 from concurrent.futures.process import BrokenProcessPool
 from logging.handlers import TimedRotatingFileHandler
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import psycopg2
 
 from ingest import match_cache, match_jobs, match_pool, watch
 from ingest.component_map import mapped_identities
@@ -126,6 +127,8 @@ def _cve_state(cve: str, entry: dict, has_data: bool = True) -> dict:
     if entry["status"] == "unknown":
         return {"id": cve, "status": "unknown", "fixed": None, "fix_kb": None}
     fix = (entry.get("_patched") or {}).get(cve)
+    if fix and fix[0] is None:      # a fix is reached only if the component runs on the platform we do not know
+        return {"id": cve, "status": "unknown", "fixed": None, "fix_kb": None}
     if fix:
         return {"id": cve, "status": "patched", "fixed": fix[0], "fix_kb": fix[1]}
     # without a single affected row the CVE is not analysed yet: nothing can be ruled out
@@ -295,15 +298,18 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
                     also = []
                     had_own = bool(f)                              # the own identity found CVEs itself
                     todo = [m for m in mapped if m.mode == "merge" or not f]
+                    decidable = None                               # CVEs a re-match of matched_ident can judge
                     if todo:
-                        merged, first = dict(f), None
+                        merged, first, first_added = dict(f), None, []
                         for m in todo:
                             try:
                                 part = match(conn, m.identity, m.version, rel if m.identity.startswith("pkg:") else None,
                                              curations, servicing_track=preferred_track, host=host,
                                              component_metadata=metadata, **want)
+                            except psycopg2.Error:
+                                raise                              # no answer, not a clean one
                             except Exception:
-                                part = {}
+                                part = {}                          # a mapped identity that cannot be asked
                             added = [cve_id for cve_id in part if cve_id not in merged]
                             for cve_id in added:
                                 merged[cve_id] = list(part[cve_id])
@@ -311,8 +317,9 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
                                 if had_own:
                                     also.append(m.identity)        # only reported when it ADDED to the own answer
                                 if first is None:
-                                    first = m
+                                    first, first_added = m, added
                         if first is not None:
+                            decidable = set(f) if f else set(first_added)
                             if f:                                  # own identity found CVEs too: it stays the answer's identity
                                 identity_source = "primary"
                             else:
@@ -326,7 +333,7 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
                                 "remediation": remediation(
                                     f, component=matched_ident, version=ver, preferred_track=preferred_track),
                                 "cves": _fmt(f), "identity_source": identity_source,
-                                "_matched_component": matched_ident, "_patched": fixes_met}
+                                "_matched_component": matched_ident, "_patched": fixes_met, "_decidable": decidable}
                 except Exception as e:
                     cache[k] = {"status": "unknown", "cves": [], "error": str(e),
                                 "identity_source": "primary", "_matched_component": ident}
@@ -376,7 +383,9 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
                             repo_cache[rk] = None            # unparseable repo version → can't decide
                     still_open = repo_cache[rk]
                     if still_open is not None:
-                        fixedset = {cv["id"] for cv in entry["cves"] if cv["id"] not in still_open}
+                        judged = entry.get("_decidable")
+                        fixedset = {cv["id"] for cv in entry["cves"]
+                                    if cv["id"] not in still_open and (judged is None or cv["id"] in judged)}
                         entry = {**entry, "cves": [{**cv, "repo_fixable": cv["id"] in fixedset}
                                                    for cv in entry["cves"]]}
                         extra["repo_fixed_cves"] = sorted(fixedset)
@@ -394,6 +403,26 @@ _NO_CACHE_FIELDS = ("release", "servicing_track", "repository_version")
 _STORED_STATUS = ("vulnerable", "compliant", "unknown")
 
 
+def _asked(component: dict) -> tuple:
+    """(identifier, version, context): everything of a component that can change its answer."""
+    purl, cpe = component.get("purl") or "", component.get("cpe") or ""
+    ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
+    ver = component.get("version") or ""
+    if not ident:
+        return "", ver, []
+    context = [f"{f}={component[f]}" for f in ("purl", "cpe") if component.get(f) and component[f] != ident]
+    context += [f"map={m.identity}" for m in mapped_identities(component, ident, ver)]
+    return ident, ver, context
+
+
+def question_key(component: dict) -> str:
+    """Two components with the same key get the same answer (name and path count only through the map)."""
+    ident, ver, context = _asked(component)
+    if not ident:       # the component map still reads name and path: only exact copies are the same question
+        return json.dumps(component, sort_keys=True, default=str)
+    return json.dumps([ident, ver, context, *[component.get(f) for f in _NO_CACHE_FIELDS]], default=str)
+
+
 def _bulk_match_cached(components: list, host=None, positions=None, compute=None, asked=True) -> list:
     """_bulk_match with the shared result cache in front: known components are answered from it, only
     the rest is computed (and then stored). Same rows, same order, same `positions` contract.
@@ -404,12 +433,8 @@ def _bulk_match_cached(components: list, host=None, positions=None, compute=None
     keys = [None] * n
     for i, c in enumerate(components):
         if isinstance(c, dict) and not any(c.get(f) for f in _NO_CACHE_FIELDS):
-            purl, cpe = c.get("purl") or "", c.get("cpe") or ""
-            ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
+            ident, ver, context = _asked(c)
             if ident:
-                ver = c.get("version") or ""
-                context = [f"{f}={c[f]}" for f in ("purl", "cpe") if c.get(f) and c[f] != ident]
-                context += [f"map={m.identity}" for m in mapped_identities(c, ident, ver)]
                 keys[i] = match_cache.make_key(ident, ver, *context)
     idx = [i for i in range(n) if keys[i]]
     version_before = match_cache.data_version_or_none() if idx else None
