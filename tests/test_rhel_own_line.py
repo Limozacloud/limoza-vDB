@@ -59,3 +59,12 @@ def test_second_fix_on_own_line_not_reached_is_vulnerable(monkeypatch):
 def test_no_fix_on_own_line_is_vulnerable(monkeypatch):
     findings, _ = _run("1.0.9-9.el9_7", ROWS, monkeypatch)
     assert "CVE-1" in findings
+
+
+def test_a_reached_red_hat_fix_does_not_close_an_open_oracle_fix(monkeypatch):
+    oracle = ("CVE-1", "oracle", "el9", None, "1.0.9-12.el9", None, "rpm", "fixed", None, None)
+    rows = [_row("el9_6", "1.0.9-7.el9_6.3"), oracle]
+    monkeypatch.setattr(m, "_RHEL_ASSUME_LATEST_MINOR", True)
+    patched = {}
+    findings = m.match(_Conn(rows), "pkg:rpm/ol/brotli@1.0.9-7.el9_6.3?distro=ol-9.6", patched=patched)
+    assert [hit[0] for hit in findings["CVE-1"]] == ["oracle"]      # the open finding outranks `patched`

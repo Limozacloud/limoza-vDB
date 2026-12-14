@@ -1333,6 +1333,7 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     tag = _DIST.search(version or "") if ptype == "rpm" and not suse else None
     own_line = f"el{tag.group(1)}" if tag and "_" in tag.group(1) else None
     own_met, own_open = {}, set()             # cve_id -> highest own-line fix reached / cve_ids with one not reached
+    own_src = {}                              # cve_id -> the sources whose own-line fix is reached
     findings = {}
     for cid, src, rel_row, intro, fixed, last, scheme, status, sraw, mstream in rows:
         if sraw in _SKIP_RAW:            # deprioritised vendor fix-state (Red Hat "Fix deferred")
@@ -1362,8 +1363,10 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
         if own_line and rel_row == own_line and ctx["fixed"] and ctx["status"] not in _SKIP:
             if not meets_fix(scheme, version, ctx["fixed"]):
                 own_open.add(cid)
-            elif cid not in own_met or _v(scheme, ctx["fixed"]) > _v(scheme, own_met[cid][0]):
-                own_met[cid] = (ctx["fixed"], scheme)
+            else:
+                own_src.setdefault(cid, set()).add(src)
+                if cid not in own_met or _v(scheme, ctx["fixed"]) > _v(scheme, own_met[cid][0]):
+                    own_met[cid] = (ctx["fixed"], scheme)
         if is_vulnerable(scheme, version, ctx["introduced"], ctx["fixed"], ctx["last_affected"], ctx["status"]):
             findings.setdefault(cid, []).append((src, ctx["status"], ctx["fixed"], None, scheme))
         elif patched is not None and ctx["status"] not in _SKIP and meets_fix(scheme, version, ctx["fixed"]):
@@ -1372,6 +1375,12 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
                 patched[cid] = (ctx["fixed"], None)
     for cid, (fix, _) in own_met.items():
         if cid not in own_open:
+            # only the same vendor's other minor lines are settled: an Oracle fix that is not reached
+            # stays open on a host that only reaches the Red Hat build
+            other = [hit for hit in findings.get(cid, []) if hit[0] not in own_src[cid]]
+            if other:
+                findings[cid] = other
+                continue
             findings.pop(cid, None)
             if patched is not None:
                 patched.setdefault(cid, (fix, None))

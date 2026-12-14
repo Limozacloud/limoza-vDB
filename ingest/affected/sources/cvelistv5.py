@@ -137,6 +137,8 @@ def _purl_rows(cid: str, cna: dict, seen: set):
         eco, name = _eco_name(base)
         if not name:
             continue
+        if eco == "maven":
+            name = name.replace("/", ":")          # matched as group:artifact, like GHSA and OSV rows
         for intro, fixed, last, status, scheme in _ranges(a):
             key = (base, intro, fixed, last, status)
             if key in seen:
