@@ -1158,11 +1158,33 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
     for cid, rows in by_cve.items():
         met = []
         hits = _cpe_verdict(version, rows, normalizer, fam == "sql_server", servicing_track, met=met, met_line=met_line)
+        if not hits:
+            hits = _uncertified(version, rows, normalizer, fam == "sql_server", servicing_track, met_line)
         if hits:
             findings[cid] = hits
         elif met and patched is not None:
             patched[cid] = met[-1]
     return findings
+
+
+def _uncertified(version, rows, normalizer, preserve_fixes, servicing_track, met_line):
+    """The open hits of a component that only a fix of unconfirmed applicability would clear, else [].
+
+    A row whose product, channel or edition the host did not tell (state "unknown") must not clear a
+    fix that certainly applies: a Windows Server 2025 without edition data is not patched by the lower
+    hotpatch build. A build that is exactly such a fix build exists only through that channel and
+    counts. With no row certain at all, every one of them has to be reached."""
+    def certain(row):
+        return row[-1].get("state", "applicable") == "applicable"
+
+    unsure = [r for r in rows if not certain(r)]
+    if not unsure or any(r[2] == version for r in unsure):
+        return []
+    sure = [r for r in rows if certain(r)]
+    hits = []
+    for group in ([sure] if sure else [[r] for r in unsure]):
+        hits += _cpe_verdict(version, group, normalizer, preserve_fixes, servicing_track, met_line=met_line)
+    return hits
 
 
 def is_third_party_build(purl):
