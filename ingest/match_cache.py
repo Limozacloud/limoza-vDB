@@ -21,6 +21,7 @@ If the store cannot be read or written the call degrades to "not stored" — mat
 """
 import hashlib
 import json
+import logging
 import os
 import threading
 import time
@@ -37,6 +38,11 @@ _COMPONENT_FIELDS = ("purl", "cpe", "version", "name", "path")      # what the m
 _lock = threading.Lock()
 _dv = {"t": 0.0, "v": ""}
 _code = {"v": ""}
+
+
+def _warn(action: str, error: Exception) -> None:
+    """Matching works without the store, so say that it failed: otherwise nobody notices."""
+    logging.getLogger("vdb.match").warning("match store %s failed: %s", action, type(error).__name__)
 
 
 def enabled() -> bool:
@@ -59,16 +65,17 @@ def _matcher_version() -> str:
     return _code["v"]
 
 
-def data_version() -> str:
+def data_version(fresh: bool = False) -> str:
     now = time.time()
     with _lock:
-        if _dv["v"] and now - _dv["t"] < _DV_SECONDS:
+        if not fresh and _dv["v"] and now - _dv["t"] < _DV_SECONDS:
             return _dv["v"]
     conn = get_conn()
     try:
         with conn.cursor() as cur:
             cur.execute("""SELECT (SELECT coalesce(max(id), 0) FROM sync_log WHERE source = 'affected' AND phase = 'ingest'),
                                   (SELECT count(*) FROM curation), (SELECT count(*) FROM lve),
+                                  (SELECT count(*) FROM curation WHERE expires_at IS NULL OR expires_at > now()),
                                   (SELECT count(*) FROM cve),
                                   (SELECT coalesce(max(n), 0) FROM match_epoch)""")
             parts = list(cur.fetchone())
@@ -81,6 +88,15 @@ def data_version() -> str:
     return v
 
 
+def data_version_or_none() -> str | None:
+    """The current data version, None when it cannot be read (the answers are then computed, not stored)."""
+    try:
+        return data_version(fresh=True)
+    except Exception as e:
+        _warn("version", e)
+        return None
+
+
 def bump() -> None:
     """Data changed through this API (add-cve / lve / curation): every stored answer is out of date."""
     try:
@@ -90,8 +106,8 @@ def bump() -> None:
                 cur.execute("INSERT INTO match_epoch (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = match_epoch.n + 1")
         finally:
             conn.close()
-    except Exception:
-        pass
+    except Exception as e:
+        _warn("invalidate", e)
     with _lock:
         _dv.update(t=0.0, v="")
 
@@ -116,8 +132,11 @@ def _package_vendor(component: dict) -> tuple:
     return None, None
 
 
-def make_key(ident: str, version: str) -> str:
-    return hashlib.sha1((ident + "\x00" + version).encode()).hexdigest()
+def make_key(ident: str, version: str, *context: str) -> str:
+    """`context` is whatever else changes the answer of this component: its other identifier and the
+    identities the component map derives from its name or path. Without it two different questions
+    would share one stored answer."""
+    return hashlib.sha1("\x00".join((ident, version, *context)).encode()).hexdigest()
 
 
 def mget(keys: list, asked: bool = True) -> list:
@@ -138,16 +157,20 @@ def mget(keys: list, asked: bool = True) -> list:
         finally:
             conn.close()
         return [found.get(k) for k in keys]
-    except Exception:
+    except Exception as e:
+        _warn("read", e)
         return [None] * len(keys)
 
 
-def mset(items: dict) -> None:
-    """Store {key: (component, result row)} under the current data version."""
+def mset(items: dict, computed_with: str | None = None) -> None:
+    """Store {key: (component, result row)}. `computed_with` is the data version read before the answers
+    were computed: if the data has changed since, they are dropped instead of being labelled as current."""
     if not items:
         return
     try:
-        dv = data_version()
+        dv = data_version(fresh=True)
+        if computed_with is not None and dv != computed_with:
+            return
         rows = []
         for k in sorted(items):         # one order for every writer, so two of them cannot block each other
             component, row = items[k]
@@ -164,8 +187,8 @@ def mset(items: dict) -> None:
                         package = EXCLUDED.package, vendor = EXCLUDED.vendor, computed_at = now()""", rows, page_size=200)
         finally:
             conn.close()
-    except Exception:
-        pass
+    except Exception as e:
+        _warn("write", e)
 
 
 def stats() -> dict:
@@ -222,9 +245,13 @@ def warm(workers: int = 0, chunk: int = 50, log=print) -> dict:
     conn = get_conn()
     try:
         with conn, conn.cursor() as cur:
-            # what still carries the old version got no single answer this time (or is no longer reported)
-            cur.execute("DELETE FROM match_result WHERE key = ANY(%s) AND data_version <> %s", ([k for k, _ in stale], dv))
-            gone = cur.rowcount
+            # what still carries the old version got no single answer this time (or is no longer reported);
+            # after a data change during the run it only was not stored, the next run computes it
+            gone = 0
+            if data_version(fresh=True) == dv:
+                cur.execute("DELETE FROM match_result WHERE key = ANY(%s) AND data_version <> %s",
+                            ([k for k, _ in stale], dv))
+                gone = cur.rowcount
     finally:
         conn.close()
     seconds = time.monotonic() - started

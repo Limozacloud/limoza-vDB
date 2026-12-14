@@ -91,7 +91,10 @@ def _cpe_applicability_rows(cid: str, cna: dict, seen: set):
     """cna.cpeApplicability (NVD-style) → cpe rows, same bounds as the nvd source. Only plain OR
     nodes are read: an AND node pairs the product with a platform, a negated one is an exclusion."""
     for block in cna.get("cpeApplicability") or []:
-        stack = list(block.get("nodes") or [])
+        nodes = list(block.get("nodes") or [])
+        if block.get("negate") or ((block.get("operator") or "OR").upper() == "AND" and len(nodes) > 1):
+            continue
+        stack = nodes
         while stack:
             n = stack.pop()
             if n.get("negate") or (n.get("operator") or "OR").upper() != "OR":

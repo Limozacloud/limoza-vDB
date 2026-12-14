@@ -112,7 +112,13 @@ def _fmt(findings: dict) -> list:
     return out
 
 
-def _cve_state(cve: str, entry: dict) -> dict:
+def _cve_has_data(conn, cve: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT EXISTS (SELECT 1 FROM affected WHERE cve_id = %s)", (cve,))
+        return bool(cur.fetchone()[0])
+
+
+def _cve_state(cve: str, entry: dict, has_data: bool = True) -> dict:
     """What one CVE means for one component: vulnerable, patched (the fix is reached), not_affected or unknown."""
     own = next((c for c in entry.get("cves", []) if c["id"] == cve), None)
     if own:
@@ -122,7 +128,8 @@ def _cve_state(cve: str, entry: dict) -> dict:
     fix = (entry.get("_patched") or {}).get(cve)
     if fix:
         return {"id": cve, "status": "patched", "fixed": fix[0], "fix_kb": fix[1]}
-    return {"id": cve, "status": "not_affected", "fixed": None, "fix_kb": None}
+    # without a single affected row the CVE is not analysed yet: nothing can be ruled out
+    return {"id": cve, "status": "not_affected" if has_data else "unknown", "fixed": None, "fix_kb": None}
 
 
 _LOG, _LOG_LOCK = None, threading.Lock()
@@ -186,6 +193,7 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
     try:
         curations = load_curations(conn)          # load once, apply to every component
         cache, repo_cache, results = {}, {}, []
+        has_data = _cve_has_data(conn, cve) if cve else True
         # An explicit request-level `host` is the fallback context (a caller may still pass one); each
         # component's own CPE fields override it below. There is NO shared batch-level host DERIVED from
         # other components' CPEs — a fleet-scale request is a deduplicated distinct-CPE list across many
@@ -337,7 +345,7 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
             # Re-match with that version as the installed one — a CVE that drops out is one the repo
             # version fixes (same comparator, vendor scoping, epoch, curations as the real match).
             repo_ver = c.get("repository_version")
-            extra = {"cve": _cve_state(cve, entry)} if cve else {}
+            extra = {"cve": _cve_state(cve, entry, has_data)} if cve else {}
             if repo_ver:
                 extra["repository_version"] = repo_ver
                 extra["repo_fixed_cves"] = []
@@ -399,8 +407,12 @@ def _bulk_match_cached(components: list, host=None, positions=None, compute=None
             purl, cpe = c.get("purl") or "", c.get("cpe") or ""
             ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
             if ident:
-                keys[i] = match_cache.make_key(ident, c.get("version") or "")
+                ver = c.get("version") or ""
+                context = [f"{f}={c[f]}" for f in ("purl", "cpe") if c.get(f) and c[f] != ident]
+                context += [f"map={m.identity}" for m in mapped_identities(c, ident, ver)]
+                keys[i] = match_cache.make_key(ident, ver, *context)
     idx = [i for i in range(n) if keys[i]]
+    version_before = match_cache.data_version_or_none() if idx else None
     cached = {}
     for i, row in zip(idx, match_cache.mget([keys[i] for i in idx], asked)):
         if row is not None:
@@ -417,9 +429,10 @@ def _bulk_match_cached(components: list, host=None, positions=None, compute=None
         for r in rows:
             out.append(r)
             out_pos.append(i)
-        if i not in cached and keys[i] and len(rows) == 1 and rows[0].get("status") in _STORED_STATUS:
+        if (i not in cached and keys[i] and len(rows) == 1 and rows[0].get("status") in _STORED_STATUS
+                and not rows[0].get("error")):
             store[keys[i]] = (components[i], rows[0])
-    match_cache.mset(store)
+    match_cache.mset(store, version_before)
     if positions is not None:
         positions.extend(out_pos)
     return out

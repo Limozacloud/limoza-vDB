@@ -4,6 +4,7 @@ Threads do not help here (one Python process uses one core), so the batch is cut
 that worker processes compute. Components are independent of each other, so the chunk answers put
 together in input order are the same as the answer of a single pass.
 """
+import json
 import multiprocessing
 import os
 import threading
@@ -56,6 +57,31 @@ def usable(components) -> bool:
 
 
 def run(components, kwargs, gone=None, positions=None):
+    """Like _run, but identical components are matched once, also when they would fall into different chunks."""
+    keys = [json.dumps(c, sort_keys=True, default=str) for c in components]
+    first = {}
+    for key, component in zip(keys, components):
+        first.setdefault(key, component)
+    if len(first) == len(components):
+        return _run(components, kwargs, gone, positions)
+    unique, rows_at = list(first.values()), []
+    results, done = _run(unique, kwargs, gone, rows_at)
+    if results is None:
+        return None, done
+    rows_of = {}
+    for row, at in zip(results, rows_at):
+        rows_of.setdefault(at, []).append(row)
+    number = {key: n for n, key in enumerate(first)}
+    out = []
+    for i, key in enumerate(keys):
+        for row in rows_of.get(number[key], []):
+            out.append(row)
+            if positions is not None:
+                positions.append(i)
+    return out, len(components)
+
+
+def _run(components, kwargs, gone=None, positions=None):
     """(results, components_done). results is None when `gone()` said the caller left.
     Only WORKERS chunks of one request are queued at a time, so concurrent requests take turns."""
     starts = range(0, len(components), CHUNK)

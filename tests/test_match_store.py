@@ -21,7 +21,8 @@ def _store(monkeypatch, known):
     kept, asked = {}, []
     monkeypatch.setattr(C, "enabled", lambda: True)
     monkeypatch.setattr(C, "mget", lambda keys, flag=True: asked.append(flag) or [known.get(k) for k in keys])
-    monkeypatch.setattr(C, "mset", kept.update)
+    monkeypatch.setattr(C, "mset", lambda items, computed_with=None: kept.update(items))
+    monkeypatch.setattr(C, "data_version_or_none", lambda: "v1")
     return kept, asked
 
 
