@@ -613,7 +613,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/match":
             cve = str(body.get("cve") or "").strip().upper()
             components = body.get("components") or []
-            gone = lambda: _client_gone(self.connection)
+            def gone():
+                return _client_gone(self.connection)
             started = time.monotonic()
             try:
                 if cve:      # not from the cache: the cached answers do not know which fixes are reached

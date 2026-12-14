@@ -56,7 +56,9 @@ def test_source_is_asked_only_when_the_package_has_no_rows_at_all():
 
 
 def test_finding_and_patched_host():
-    row = lambda cve, rel, fixed, status: (cve, "suse", rel, "0", fixed, None, "rpm", status, None, None)
+    def row(cve, rel, fixed, status):
+        return (cve, "suse", rel, "0", fixed, None, "rpm", status, None, None)
+
     rows = [row("CVE-1", "sles15sp5", "1.1.1l-150500.17.31.1", "fixed"), row("CVE-2", "sles15sp5", "1.1.1l-150500.17.20.1", "fixed")]
     found = M.match(_Conn({"libopenssl1_1": LANES}, rows), PURL, None, None, {})
     assert set(found) == {"CVE-1"}
