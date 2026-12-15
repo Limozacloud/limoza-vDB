@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.2](https://github.com/Limozacloud/limoza-vDB/compare/v1.0.1...v1.0.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **match:** one stored answer per component ([#93](https://github.com/Limozacloud/limoza-vDB/issues/93)) ([9f9eb43](https://github.com/Limozacloud/limoza-vDB/commit/9f9eb437bcc3bdcb9098609c789390cc3813ab24))
+
 ## [1.0.1](https://github.com/Limozacloud/limoza-vDB/compare/v1.0.0...v1.0.1) (2026-12-15)
 
 
