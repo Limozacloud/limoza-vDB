@@ -223,11 +223,62 @@ def _warm_chunk(components: list) -> None:
     api._bulk_match_cached(components, asked=False)
 
 
+def _rekey_plan(rows: list) -> tuple:
+    """rows: [(key, new_key, last_asked)]. Returns (delete_keys, [(old_key, new_key, last_asked)]).
+
+    One row per new key stays: the one that already has that key, else the first. It takes the latest
+    `last_asked` of its group, so a component asked recently is not dropped as unused."""
+    holder, latest = {}, {}
+    for key, new, last in rows:
+        if new not in holder or key == new:
+            holder[new] = key
+        latest[new] = max(latest.get(new, last), last)
+    delete = [key for key, new, _ in rows if holder[new] != key]
+    keep = [(key, new, latest[new]) for key, new, _ in rows if holder[new] == key]
+    return delete, keep
+
+
+def rekey(log=print) -> dict:
+    """Bring stored rows to the current form of the key: one row per component, however it was asked.
+    Idempotent; with nothing to change it only reads the table."""
+    from ingest import api              # imported here: api imports this module
+    conn = get_conn()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("SELECT key, component, last_asked FROM match_result")
+            rows = []
+            for key, component, last in cur.fetchall():
+                try:
+                    ident, ver, context = api._asked(json.loads(component))
+                except Exception:
+                    continue
+                if ident:
+                    rows.append((key, make_key(ident, ver, *context), last))
+            stale = [r for r in rows if r[0] != r[1]]
+            if not stale:
+                return {"rows": len(rows), "deleted": 0, "kept": 0}
+            groups = {}
+            for r in rows:
+                groups.setdefault(r[1], []).append(r)
+            todo = [r for g in groups.values() if len(g) > 1 or g[0][0] != g[0][1] for r in g]
+            delete, move = _rekey_plan(todo)
+            for i in range(0, len(delete), 5000):
+                cur.execute("DELETE FROM match_result WHERE key = ANY(%s)", (delete[i:i + 5000],))
+            psycopg2.extras.execute_batch(
+                cur, "UPDATE match_result SET key = %s, last_asked = %s WHERE key = %s",
+                [(new, last, key) for key, new, last in move], page_size=1000)
+            log(f"  match-warm: rekey {len(delete):,} duplicate rows removed, {len(move):,} rows kept under their key")
+            return {"rows": len(rows), "deleted": len(delete), "kept": len(move)}
+    finally:
+        conn.close()
+
+
 def warm(workers: int = 0, chunk: int = 50, log=print) -> dict:
     """Compute every stored component whose answer is out of date, and drop what nobody asks for any more.
     Runs after the daily import, so the callers find their answers instead of waiting for them."""
     import multiprocessing
     workers = workers or int(os.environ.get("MATCH_WARM_WORKERS") or min(8, os.cpu_count() or 1))
+    rekey(log)
     dv = data_version()
     conn = get_conn()
     try:

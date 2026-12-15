@@ -403,15 +403,43 @@ _NO_CACHE_FIELDS = ("release", "servicing_track", "repository_version")
 _STORED_STATUS = ("vulnerable", "compliant", "unknown")
 
 
+def _real(value, prefix: str) -> str:
+    """A purl / cpe as given, "" for what only stands in its place: the backend sends the text "BsonNull" for a
+    missing cpe, and that must not make a second question out of a component."""
+    value = value if isinstance(value, str) else ""
+    return value if value.startswith(prefix) else ""
+
+
+def _identifier_version(ident: str) -> str:
+    """The version the matcher compares when the request gives none: the one in the purl (with the rpm
+    epoch, as match() adds it) or in the cpe."""
+    try:
+        if ident.startswith("cpe:"):
+            return parse_cpe(ident)[1] or ""
+        _, _, version, quals, _ = parse_purl(ident)
+    except Exception:
+        return ""
+    if version and quals.get("epoch") and ident.startswith("pkg:rpm/") and ":" not in version:
+        version = f"{quals['epoch']}:{version}"
+    return version or ""
+
+
 def _asked(component: dict) -> tuple:
-    """(identifier, version, context): everything of a component that can change its answer."""
-    purl, cpe = component.get("purl") or "", component.get("cpe") or ""
-    ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
-    ver = component.get("version") or ""
+    """(identifier, version, context): everything of a component that can change its answer.
+
+    One component, one stored answer: a purl or cpe that is only a placeholder ("BsonNull") is none, the `version`
+    field only counts when it says something the identifier does not (the matcher takes it over the version in the purl / cpe, so an equal one changes nothing), and a
+    generic purl is no context either (it never matches; the component map reads it, and that shows as `map=`)."""
+    purl, cpe = _real(component.get("purl"), "pkg:"), _real(component.get("cpe"), "cpe:")
+    generic = purl.startswith("pkg:generic/")
+    ident = purl if (purl and not generic) else (cpe or purl)
+    field = ver = component.get("version") or ""
     if not ident:
         return "", ver, []
-    context = [f"{f}={component[f]}" for f in ("purl", "cpe") if component.get(f) and component[f] != ident]
-    context += [f"map={m.identity}" for m in mapped_identities(component, ident, ver)]
+    if ver and ver == _identifier_version(ident):
+        ver = ""
+    context = [f"{f}={v}" for f, v in (("purl", purl), ("cpe", cpe)) if v and v != ident and not (f == "purl" and generic)]
+    context += [f"map={m.identity}" for m in mapped_identities(component, ident, field)]   # as _bulk_match asks it
     return ident, ver, context
 
 
@@ -441,7 +469,8 @@ def _bulk_match_cached(components: list, host=None, positions=None, compute=None
     cached = {}
     for i, row in zip(idx, match_cache.mget([keys[i] for i in idx], asked)):
         if row is not None:
-            cached[i] = row
+            # one stored answer serves every shape of the question; `version` echoes the caller's own field
+            cached[i] = {**row, "version": components[i].get("version") or ""} if "version" in row else row
     miss = [i for i in range(n) if i not in cached]
     by_miss, pos_m = {}, []
     if miss:
