@@ -1,10 +1,11 @@
 """Plain REST API — bulk match + LVE create, no LLM, zero per-call cost.
 
-Runs the same matcher core as `vdb match` / the MCP tools, but as a direct HTTP service
+Runs the same matcher core as `vdb match`, but as a direct HTTP service
 for batch callers (a scanner / Windmill posting tens of thousands of components at once).
 No model is involved, so there is no token cost — just a DB lookup.
 
     GET  /healthz
+    GET  /watch[?since=ISO]  (any valid token) → new CVEs worth a look, as the watcher service (`vdb watch`) collected them.
     POST /match   (any valid token)   { "components": [ {purl|cpe, version, release?,
                                          repository_version?, servicing_track?}, … ] }
                                        → per component {status, cves} + summary. Deduped.
@@ -12,24 +13,37 @@ No model is involved, so there is no token cost — just a DB lookup.
                                        (does the version in your repo close it? re-match & diff).
     POST /lve     (role lve_writer)    { "product", "title", "fixed"?, … } → create an LVE
                                        (a DB trigger materialises its affected row at once).
+    POST /add-cve (role cve_writer)    { "cve_ids": ["CVE-…", …] } (max 50) → load brand-new CVEs now
+                                       (CVE record + cvelistv5 affected rows, see `vdb add-cve`).
 
 Auth: a Bearer HS256 JWT — the same token `vdb create-token` mints — verified locally with
 the standard library (no external call). /match accepts any valid token; /lve requires the
-lve_writer role. With no HASURA_JWT_SECRET set, auth is disabled (dev only).
+lve_writer role, /add-cve the cve_writer role (mint with `vdb create-token --role cve_writer`). With no HASURA_JWT_SECRET set, auth is disabled (dev only).
 
 Run: `vdb api` (or `python -m ingest.api`); listens on $API_PORT (default 8770).
 """
 import base64
 import datetime
+import gzip
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
+import select
+import socket
+import sys
+import threading
 import time
+from concurrent.futures.process import BrokenProcessPool
+from logging.handlers import TimedRotatingFileHandler
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import psycopg2
 
-from ingest.component_alias import temporary_cpe_alias
+from ingest import match_cache, match_jobs, match_pool, watch
+from ingest.component_map import mapped_identities
+from ingest.core.cveid import normalize
 from ingest.core.db import get_conn
 from ingest.match import (_sharepoint_product_line, cpe_qualifiers, is_third_party_build,
                           load_curations, match, parse_cpe, parse_purl, remediation)
@@ -37,17 +51,21 @@ from ingest.match import (_sharepoint_product_line, cpe_qualifiers, is_third_par
 # Microsoft .NET CPE products whose `other` field carries the MSRC family (dotnet_framework_product).
 _DOTNET_CPE_PRODUCTS = {".net_framework", ".net", ".net_core", "asp.net_core", "dotnet_framework"}
 
-# INTERMEDIATE (remove with GH #66): glance bakes R2/SP into the Windows product name
-# (windows_server_2012_r2), but our affected rows key the host by the BASE product in source_data
-# (windows_server_2012 — the R2/SP distinction lives in the CPE update field). Fold the suffix off
-# the host's windows_product so Microsoft applicability matches. Verified: _r2/_sp never appears in
-# source_data.windows_product, so this only aligns the host, it never loses a real distinction.
-_WIN_R2_SP = re.compile(r"(.+?)_(r2|sp\d+)$")
+# INTERMEDIATE (remove with GH #66): glance used to bake R2/SP into the Windows product name
+# (windows_server_2012_r2); the NVD form keeps them in the CPE update field (windows_server_2012 + r2).
+# What the MSRC rows carry in source_data.windows_product: the R2 releases keep _r2
+# (windows_server_2012_r2, windows_server_2008_r2), SP2 does not (windows_server_2008, checked on the
+# stored rows). So _spN is folded off the host product and R2 is always present, whichever form the CPE has.
+_WIN_SP = re.compile(r"(.+?)_(sp\d+)$")
 
 
-def _win_base_product(prod: str) -> str:
-    m = _WIN_R2_SP.match(prod or "")
-    return m.group(1) if m else prod
+def _win_host_product(prod: str, update: str = "") -> str:
+    """The windows_product an MSRC row of this host's release carries."""
+    m = _WIN_SP.match(prod or "")
+    base = m.group(1) if m else (prod or "")
+    if update == "r2" and not base.endswith("_r2"):
+        base += "_r2"
+    return base
 
 
 _SECRET = os.environ.get("HASURA_JWT_SECRET", "")
@@ -95,12 +113,90 @@ def _fmt(findings: dict) -> list:
     return out
 
 
-def _bulk_match(components: list, host=None) -> list:
-    """Match a batch; identical (ident, version, release) tuples are computed once."""
+def _cve_has_data(conn, cve: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT EXISTS (SELECT 1 FROM affected WHERE cve_id = %s)", (cve,))
+        return bool(cur.fetchone()[0])
+
+
+def _cve_state(cve: str, entry: dict, has_data: bool = True) -> dict:
+    """What one CVE means for one component: vulnerable, patched (the fix is reached), not_affected or unknown."""
+    own = next((c for c in entry.get("cves", []) if c["id"] == cve), None)
+    if own:
+        return {"id": cve, "status": "vulnerable", "fixed": own["fixed"], "fix_kb": own["fix_kb"]}
+    if entry["status"] == "unknown":
+        return {"id": cve, "status": "unknown", "fixed": None, "fix_kb": None}
+    fix = (entry.get("_patched") or {}).get(cve)
+    if fix and fix[0] is None:      # a fix is reached only if the component runs on the platform we do not know
+        return {"id": cve, "status": "unknown", "fixed": None, "fix_kb": None}
+    if fix:
+        return {"id": cve, "status": "patched", "fixed": fix[0], "fix_kb": fix[1]}
+    # without a single affected row the CVE is not analysed yet: nothing can be ruled out
+    return {"id": cve, "status": "not_affected" if has_data else "unknown", "fixed": None, "fix_kb": None}
+
+
+_LOG, _LOG_LOCK = None, threading.Lock()
+
+
+def _log(message: str) -> None:
+    """Request log (sizes and durations, never content): a file, rotated at midnight UTC, one old day kept."""
+    global _LOG
+    with _LOG_LOCK:
+        if _LOG is None:
+            logger = logging.getLogger("vdb.match")
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
+            try:
+                handler = TimedRotatingFileHandler(os.environ.get("MATCH_LOG_FILE", "/tmp/vdb-match.log"),
+                                                   when="midnight", backupCount=1, utc=True, encoding="utf-8")
+            except OSError:
+                handler = logging.StreamHandler(sys.stdout)
+            formatter = logging.Formatter("%(asctime)sZ %(message)s")
+            formatter.converter = time.gmtime
+            handler.setFormatter(formatter)
+            logger.addHandler(handler)
+            _LOG = logger
+    _LOG.info(message)
+
+
+class _ClientGone(Exception):
+    """The caller closed the connection: nobody is waiting for this answer any more."""
+
+
+def _client_gone(sock) -> bool:
+    """True when the peer has closed the connection. Only valid after the request body was read:
+    a readable socket then means end of stream (or a further request, which is left unread)."""
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable) and not sock.recv(1, socket.MSG_PEEK)
+    except OSError:
+        return True
+
+
+def _match_any(components: list, host=None, positions=None, cve=None, gone=None) -> list:
+    """Large batches on several cores, small ones in this process. Only for HTTP requests: the job
+    workers are daemon processes already running side by side and call _bulk_match directly."""
+    if match_pool.usable(components):
+        try:
+            results, done = match_pool.run(components, {"host": host, "cve": cve}, gone, positions)
+        except BrokenProcessPool:
+            _log("match: a worker process died, computing in one process")
+        else:
+            if results is None:
+                _log(f"match aborted: client gone after {done} of {len(components)} components")
+                raise _ClientGone
+            return results
+    return _bulk_match(components, host, positions, cve=cve, gone=gone)
+
+
+def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None) -> list:
+    """Match a batch; identical (ident, version, release) tuples are computed once. With `cve` every result also says
+    what that CVE means for the component (field `cve`); everything else in the answer is the same as without it."""
     conn = get_conn()
     try:
         curations = load_curations(conn)          # load once, apply to every component
         cache, repo_cache, results = {}, {}, []
+        has_data = _cve_has_data(conn, cve) if cve else True
         # An explicit request-level `host` is the fallback context (a caller may still pass one); each
         # component's own CPE fields override it below. There is NO shared batch-level host DERIVED from
         # other components' CPEs — a fleet-scale request is a deduplicated distinct-CPE list across many
@@ -108,14 +204,21 @@ def _bulk_match(components: list, host=None) -> list:
         # making a Standard-Server record Hotpatch-applicable). glance stamps each component's own host
         # context into its CPE, so each is self-contained; the request-host only fills genuine gaps.
         request_host = dict(host) if isinstance(host, dict) else {}
-        for c in components:
+        cur_pos = None
+        for pos, c in enumerate(components):
+            if gone and gone():
+                _log(f"match aborted: client gone after {pos} of {len(components)} components")
+                raise _ClientGone
+            if positions is not None:   # results added since the last turn belong to the previous input
+                positions.extend([cur_pos] * (len(results) - len(positions)))
+            cur_pos = pos
             purl, cpe = c.get("purl") or "", c.get("cpe") or ""
             # a generic purl (pkg:generic/…) carries no ecosystem and never matches; prefer
             # the CPE then. A real ecosystem purl (rpm/deb/pypi/…) wins over the CPE.
             ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
             ver = c.get("version") or ""
             rel = c.get("release") or None
-            alias = temporary_cpe_alias(c, ver)
+            mapped = mapped_identities(c, ident, ver)          # config/component_map.csv: the one place for name gaps
             if ident.startswith("pkg:rpm/") or ident.startswith("pkg:deb/"):
                 _, name, _, quals, _ = parse_purl(ident)
                 # an installed-but-not-running kernel build (active=false, rpm or deb) — the
@@ -147,11 +250,12 @@ def _bulk_match(components: list, host=None) -> list:
             # encodes the context in the CPE's 2.3 fields; the metadata block is dropped fleet-side.
             host, metadata = dict(request_host), {}
             if cpe.startswith("cpe:"):
-                cpe_prod = (cpe.lower().split(":") + [""] * 5)[4]
+                cpe_fields = cpe.lower().split(":") + [""] * 8
+                cpe_prod = cpe_fields[4]
                 q = cpe_qualifiers(cpe)
                 if cpe_prod.startswith("windows_"):
                     # An OS component: its own product + edition / installation type / Azure / arch.
-                    host["windows_product"] = _win_base_product(cpe_prod)   # INTERMEDIATE (GH #66)
+                    host["windows_product"] = _win_host_product(cpe_prod, cpe_fields[6])   # INTERMEDIATE (GH #66)
                     if q.get("sw_edition"):
                         host["windows_edition_id"] = q["sw_edition"]
                     if q.get("target_sw"):
@@ -166,7 +270,7 @@ def _bulk_match(components: list, host=None) -> list:
                     # taken by the OS product — the host installation type (server/server_core/client)
                     # in sw_edition, so a Server-Core-only .NET fix is scoped correctly.
                     if q.get("target_sw", "").startswith("windows"):
-                        host["windows_product"] = _win_base_product(q["target_sw"])   # INTERMEDIATE (GH #66)
+                        host["windows_product"] = _win_host_product(q["target_sw"])   # INTERMEDIATE (GH #66)
                     if q.get("sw_edition"):
                         host["windows_installation_type"] = q["sw_edition"]
                     if q.get("target_hw"):
@@ -174,8 +278,8 @@ def _bulk_match(components: list, host=None) -> list:
                     if cpe_prod in _DOTNET_CPE_PRODUCTS and q.get("other"):
                         metadata["dotnet_framework_product"] = q["other"]
             context_key = json.dumps({"host": host, "metadata": metadata}, sort_keys=True)
-            k = (ident, cpe, alias[0] if alias else None, ver, rel, preferred_track, context_key)
-            if k not in cache and is_third_party_build(ident):
+            k = (ident, cpe, tuple(m.identity for m in mapped), ver, rel, preferred_track, context_key)
+            if k not in cache and is_third_party_build(ident) and not mapped:
                 # Not assessable against distro advisories (see is_third_party_build) — report it as
                 # such instead of "compliant". glance sends the build's upstream identity (e.g.
                 # cpe:…:php:php:8.4.24, from the binary inside it) as a separate component.
@@ -183,34 +287,63 @@ def _bulk_match(components: list, host=None) -> list:
                             "identity_source": "primary", "_matched_component": ident}
             if k not in cache:
                 try:
+                    fixes_met = {}
+                    want = {"patched": fixes_met} if cve else {}
                     f = match(conn, ident, ver, rel, curations, servicing_track=preferred_track,
-                              host=host, component_metadata=metadata)
+                              host=host, component_metadata=metadata, **want)
                     matched_ident = ident
                     identity_source = "primary"
-                    # Compatibility path for components already present in legacy inventory
-                    # under a reviewed generic PURL/name. It does not scan the host or create
-                    # records, and avoids treating a known-compliant PURL as an unsupported one.
-                    if not f and alias and alias[0] != ident:
-                        try:
-                            alias_findings = match(
-                                conn, alias[0], ver, rel, curations,
-                                servicing_track=preferred_track, host=host,
-                                component_metadata=metadata,
-                            )
-                        except Exception:
-                            alias_findings = {}
-                        if alias_findings:
-                            f, matched_ident, identity_source = alias_findings, alias[0], alias[1]
-                    cache[k] = {"status": "vulnerable" if f else "compliant",
+                    # config/component_map.csv: ask the extra identities of this component. `fallback` rows only
+                    # when the own identity found nothing, `merge` rows always (only CVEs that are new are added).
+                    also = []
+                    had_own = bool(f)                              # the own identity found CVEs itself
+                    todo = [m for m in mapped if m.mode == "merge" or not f]
+                    decidable = None                               # CVEs a re-match of matched_ident can judge
+                    if todo:
+                        merged, first, first_added = dict(f), None, []
+                        for m in todo:
+                            try:
+                                part = match(conn, m.identity, m.version, rel if m.identity.startswith("pkg:") else None,
+                                             curations, servicing_track=preferred_track, host=host,
+                                             component_metadata=metadata, **want)
+                            except psycopg2.Error:
+                                raise                              # no answer, not a clean one
+                            except Exception:
+                                part = {}                          # a mapped identity that cannot be asked
+                            added = [cve_id for cve_id in part if cve_id not in merged]
+                            for cve_id in added:
+                                merged[cve_id] = list(part[cve_id])
+                            if added:
+                                if had_own:
+                                    also.append(m.identity)        # only reported when it ADDED to the own answer
+                                if first is None:
+                                    first, first_added = m, added
+                        if first is not None:
+                            decidable = set(f) if f else set(first_added)
+                            if f:                                  # own identity found CVEs too: it stays the answer's identity
+                                identity_source = "primary"
+                            else:
+                                matched_ident, identity_source = first.identity, first.reason
+                            f = merged
+                    # mapped but nothing found: a third-party build stays 'unknown', not 'compliant'
+                    unassessed = not f and bool(mapped) and is_third_party_build(ident)
+                    cache[k] = {"status": "vulnerable" if f else ("unknown" if unassessed else "compliant"),
+                                **({"reason": "third_party_build"} if unassessed else {}),
+                                **({"also_matched": also} if also else {}),
                                 "remediation": remediation(
                                     f, component=matched_ident, version=ver, preferred_track=preferred_track),
                                 "cves": _fmt(f), "identity_source": identity_source,
-                                "_matched_component": matched_ident}
+                                "_matched_component": matched_ident, "_patched": fixes_met, "_decidable": decidable}
                 except Exception as e:
                     cache[k] = {"status": "unknown", "cves": [], "error": str(e),
                                 "identity_source": "primary", "_matched_component": ident}
             entry = cache[k]
             matched_ident = entry["_matched_component"]
+            # an answer found through the component map is reported under the requested identity;
+            # the CPE it was matched with goes into matched_component
+            via_map = entry["_matched_component"] != ident     # found under a mapped identity: report the requested one
+            report_ident = ident if via_map else matched_ident
+            map_extra = {"matched_component": matched_ident} if via_map else {}
 
             def public_entry(value: dict) -> dict:
                 return {field: item for field, item in value.items() if not field.startswith("_")}
@@ -219,7 +352,7 @@ def _bulk_match(components: list, host=None) -> list:
             # Re-match with that version as the installed one — a CVE that drops out is one the repo
             # version fixes (same comparator, vendor scoping, epoch, curations as the real match).
             repo_ver = c.get("repository_version")
-            extra = {}
+            extra = {"cve": _cve_state(cve, entry, has_data)} if cve else {}
             if repo_ver:
                 extra["repository_version"] = repo_ver
                 extra["repo_fixed_cves"] = []
@@ -236,7 +369,7 @@ def _bulk_match(components: list, host=None) -> list:
                         # upgrade even when independently matching it makes the CVE disappear.
                         entry = {**entry, "cves": [{**cv, "repo_fixable": False}
                                                    for cv in entry["cves"]]}
-                        results.append({"component": matched_ident, "version": ver, **public_entry(entry), **extra})
+                        results.append({"component": report_ident, "version": ver, **map_extra, **public_entry(entry), **extra})
                         continue
                     rk = (matched_ident, repo_ver, rel, preferred_track, context_key)
                     if rk not in repo_cache:
@@ -250,14 +383,84 @@ def _bulk_match(components: list, host=None) -> list:
                             repo_cache[rk] = None            # unparseable repo version → can't decide
                     still_open = repo_cache[rk]
                     if still_open is not None:
-                        fixedset = {cv["id"] for cv in entry["cves"] if cv["id"] not in still_open}
+                        judged = entry.get("_decidable")
+                        fixedset = {cv["id"] for cv in entry["cves"]
+                                    if cv["id"] not in still_open and (judged is None or cv["id"] in judged)}
                         entry = {**entry, "cves": [{**cv, "repo_fixable": cv["id"] in fixedset}
                                                    for cv in entry["cves"]]}
                         extra["repo_fixed_cves"] = sorted(fixedset)
-            results.append({"component": matched_ident, "version": ver, **public_entry(entry), **extra})
+            results.append({"component": report_ident, "version": ver, **map_extra, **public_entry(entry), **extra})
+        if positions is not None:
+            positions.extend([cur_pos] * (len(results) - len(positions)))
         return results
     finally:
         conn.close()
+
+
+_NO_CACHE_FIELDS = ("release", "servicing_track", "repository_version")
+# "unknown" is stored too: it is as much a result of the data as a verdict, and the stored rows are the
+# list of what the VDB cannot assess yet (match_result WHERE status = 'unknown').
+_STORED_STATUS = ("vulnerable", "compliant", "unknown")
+
+
+def _asked(component: dict) -> tuple:
+    """(identifier, version, context): everything of a component that can change its answer."""
+    purl, cpe = component.get("purl") or "", component.get("cpe") or ""
+    ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
+    ver = component.get("version") or ""
+    if not ident:
+        return "", ver, []
+    context = [f"{f}={component[f]}" for f in ("purl", "cpe") if component.get(f) and component[f] != ident]
+    context += [f"map={m.identity}" for m in mapped_identities(component, ident, ver)]
+    return ident, ver, context
+
+
+def question_key(component: dict) -> str:
+    """Two components with the same key get the same answer (name and path count only through the map)."""
+    ident, ver, context = _asked(component)
+    if not ident:       # the component map still reads name and path: only exact copies are the same question
+        return json.dumps(component, sort_keys=True, default=str)
+    return json.dumps([ident, ver, context, *[component.get(f) for f in _NO_CACHE_FIELDS]], default=str)
+
+
+def _bulk_match_cached(components: list, host=None, positions=None, compute=None, asked=True) -> list:
+    """_bulk_match with the shared result cache in front: known components are answered from it, only
+    the rest is computed (and then stored). Same rows, same order, same `positions` contract.
+    `asked=False` is the nightly recomputation: it does not count as a caller asking for the component."""
+    if host or not match_cache.enabled() or not components:
+        return (compute or _bulk_match)(components, host, positions)
+    n = len(components)
+    keys = [None] * n
+    for i, c in enumerate(components):
+        if isinstance(c, dict) and not any(c.get(f) for f in _NO_CACHE_FIELDS):
+            ident, ver, context = _asked(c)
+            if ident:
+                keys[i] = match_cache.make_key(ident, ver, *context)
+    idx = [i for i in range(n) if keys[i]]
+    version_before = match_cache.data_version_or_none() if idx else None
+    cached = {}
+    for i, row in zip(idx, match_cache.mget([keys[i] for i in idx], asked)):
+        if row is not None:
+            cached[i] = row
+    miss = [i for i in range(n) if i not in cached]
+    by_miss, pos_m = {}, []
+    if miss:
+        res_m = (compute or _bulk_match)([components[i] for i in miss], None, pos_m)
+        for p, r in zip(pos_m, res_m):
+            by_miss.setdefault(miss[p], []).append(r)
+    out, out_pos, store = [], [], {}
+    for i in range(n):
+        rows = [cached[i]] if i in cached else by_miss.get(i, [])
+        for r in rows:
+            out.append(r)
+            out_pos.append(i)
+        if (i not in cached and keys[i] and len(rows) == 1 and rows[0].get("status") in _STORED_STATUS
+                and not rows[0].get("error")):
+            store[keys[i]] = (components[i], rows[0])
+    match_cache.mset(store, version_before)
+    if positions is not None:
+        positions.extend(out_pos)
+    return out
 
 
 _CUR_ACTIONS = ("suppress", "set_status", "set_fixed")
@@ -345,11 +548,19 @@ def _create_lve(d: dict) -> dict:
         conn.close()
 
 
+_ADD_CVE_LOCK = threading.Lock()
+
+
 class Handler(BaseHTTPRequestHandler):
     def _json(self, code: int, obj: dict) -> None:
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        # match answers are large and very repetitive; compress when the caller says it can read it
+        if len(body) > 1024 and "gzip" in self.headers.get("Accept-Encoding", ""):
+            body = gzip.compress(body, 5)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -357,13 +568,69 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/healthz":
             self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+        elif self.path == "/watch" or self.path.startswith("/watch?"):
+            payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+            if _SECRET and not payload:
+                return self._json(401, {"error": "unauthorized"})
+            from urllib.parse import parse_qs, urlparse
+            since = parse_qs(urlparse(self.path).query).get("since", [None])[0]
+            try:
+                out = watch.feed(since.replace(" ", "+") if since else None)
+            except ValueError:
+                return self._json(400, {"error": "since must be an ISO time"})
+            self._json(200, out)
         elif self.path == "/curation":
             payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
             if _SECRET and not payload:
                 return self._json(401, {"error": "unauthorized"})
             self._json(200, {"curations": _list_curations()})
+        elif self.path == "/match/cache":
+            payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+            if _SECRET and not payload:
+                return self._json(401, {"error": "unauthorized"})
+            self._json(200, match_cache.stats())
+        elif self.path.startswith("/match/jobs/"):
+            payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+            if _SECRET and not payload:
+                return self._json(401, {"error": "unauthorized"})
+            from urllib.parse import parse_qs, urlparse
+            u = urlparse(self.path)
+            parts = u.path.strip("/").split("/")          # match / jobs / <id> [/ results]
+            q = parse_qs(u.query)
+            try:
+                job_id = str(__import__("uuid").UUID(parts[2]))
+            except (IndexError, ValueError):
+                return self._json(404, {"error": "unknown job"})
+            if len(parts) == 3:
+                st = match_jobs.status(job_id)
+                return self._json(200, st) if st else self._json(404, {"error": "unknown job"})
+            if len(parts) == 4 and parts[3] == "results":
+                st = match_jobs.status(job_id)
+                if not st:
+                    return self._json(404, {"error": "unknown job"})
+                if st["status"] != "done":
+                    return self._json(409, {"error": "job not done", **st})
+                try:
+                    page, size = int(q.get("page", ["1"])[0]), int(q.get("size", ["500"])[0])
+                except ValueError:
+                    return self._json(400, {"error": "page and size must be integers"})
+                return self._json(200, match_jobs.results(job_id, page, size))
+            self._json(404, {"error": "not found"})
         else:
             self._json(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+        if _SECRET and not payload:
+            return self._json(401, {"error": "unauthorized"})
+        parts = self.path.strip("/").split("/")
+        if len(parts) == 3 and parts[:2] == ["match", "jobs"]:
+            try:
+                job_id = str(__import__("uuid").UUID(parts[2]))
+            except ValueError:
+                return self._json(404, {"error": "unknown job"})
+            return self._json(200, {"deleted": True}) if match_jobs.delete(job_id) else self._json(404, {"error": "unknown job"})
+        self._json(404, {"error": "not found"})
 
     def do_POST(self):
         payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
@@ -375,8 +642,31 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._json(400, {"error": "invalid json"})
 
+        if self.path == "/match/jobs":
+            try:
+                out = match_jobs.submit(body.get("components"), body.get("host"))
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            return self._json(202, out)
         if self.path == "/match":
-            res = _bulk_match(body.get("components") or [], body.get("host"))
+            cve = str(body.get("cve") or "").strip().upper()
+            components = body.get("components") or []
+            def gone():
+                return _client_gone(self.connection)
+            started = time.monotonic()
+            try:
+                if cve:      # not from the cache: the cached answers do not know which fixes are reached
+                    res = _match_any(components, body.get("host"), cve=cve, gone=gone)
+                else:
+                    res = _bulk_match_cached(components, body.get("host"),
+                                             compute=lambda c, h, p: _match_any(c, h, p, gone=gone))
+            except _ClientGone:
+                self.close_connection = True
+                return
+            # size and duration only, never the content of the request
+            _log(f"match: {len(components)} components "
+                 f"({sum(1 for c in components if isinstance(c, dict) and c.get('cpe'))} with cpe) "
+                 f"in {time.monotonic() - started:.1f}s")
             self._json(200, {
                 "total": len(res),
                 "vulnerable": sum(1 for r in res if r["status"] == "vulnerable"),
@@ -390,14 +680,29 @@ class Handler(BaseHTTPRequestHandler):
             if not body.get("product") or not body.get("title"):
                 return self._json(400, {"error": "product and title required"})
             try:
-                self._json(201, {"created": True, **_create_lve(body)})
+                out = _create_lve(body)
+                match_cache.bump()
+                self._json(201, {"created": True, **out})
             except Exception as e:
                 self._json(400, {"created": False, "error": str(e)})
+        elif self.path == "/add-cve":
+            if _SECRET and "cve_writer" not in _roles(payload):
+                return self._json(403, {"error": "cve_writer role required"})
+            ids = [normalize(c) for c in (body.get("cve_ids") or []) if isinstance(c, str)]
+            if not ids or None in ids or len(ids) > 50:
+                return self._json(400, {"error": "cve_ids: 1 to 50 valid CVE ids required"})
+            from ingest.addcve import add_many
+            with _ADD_CVE_LOCK:                 # one load at a time: two requests must not swap the same rows
+                results = add_many(ids)
+            match_cache.bump()
+            self._json(200, {"results": results, "failed": sum(1 for r in results if "error" in r)})
         elif self.path == "/curation":
             if _SECRET and "curation_writer" not in _roles(payload):
                 return self._json(403, {"error": "curation_writer role required"})
             try:
-                self._json(201, {"created": True, **_create_curation(body)})
+                out = _create_curation(body)
+                match_cache.bump()
+                self._json(201, {"created": True, **out})
             except Exception as e:
                 self._json(400, {"created": False, "error": str(e)})
         else:
@@ -412,7 +717,10 @@ def main() -> int:
     if not _SECRET:
         print("WARNING: HASURA_JWT_SECRET not set — REST API is UNAUTHENTICATED", flush=True)
     print(f"limoza-vDB REST API on :{port}  "
-          f"(POST /match · POST /lve · POST/GET /curation · GET /healthz)", flush=True)
+          f"(POST /match · POST/GET/DELETE /match/jobs · POST /lve · POST /add-cve · POST/GET /curation · GET /healthz)", flush=True)
+    match_jobs.ensure_tables()
+    match_jobs.start_workers(_bulk_match_cached)
+    watch.ensure_tables()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
     return 0
 

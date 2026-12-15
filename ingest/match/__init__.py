@@ -1,7 +1,6 @@
 """The matcher — hold a scanned component against the affected table.
 
-Shared core behind both the CLI (`vdb match`), the future /match HTTP endpoint, and
-the MCP `check_vulnerable` tool. Version comparison uses `univers` (per-ecosystem
+Shared core behind both the CLI (`vdb match`) and the /match HTTP endpoint. Version comparison uses `univers` (per-ecosystem
 version classes); the canonical status decides the verdict.
 
 A component is a purl (glance's output) with a version, optionally a release:
@@ -9,6 +8,7 @@ A component is a purl (glance's output) with a version, optionally a release:
     pkg:deb/ubuntu/curl@7.81.0-1?distro=jammy    → deb, release=jammy
     pkg:pypi/django@2.0                          → ecosystem pypi, no release
 """
+import functools
 import os
 import re
 from urllib.parse import unquote
@@ -37,6 +37,7 @@ _SKIP = {"not_affected", "under_investigation", "unknown", "wont_fix"}
 # "deferred", which already map to wont_fix. Matched against affected.status_raw (Red Hat/clones).
 _SKIP_RAW = {"Fix deferred"}
 _DIST = re.compile(r"\.el(\d+(?:_\d+)?)")
+_ORACLE_REBUILD = re.compile(r"(-\d+)\.0\.\d+(?=\.el)")     # 6.0.1.el7_9.1: Oracle's own build of Red Hat's 6.el7_9.1
 
 # Central switch — RHEL family only. OFF by default: a RHEL host is scoped strictly to the minor
 # line(s) it reports (its own dist tag + the OS minor from distro=), which is correct for an
@@ -105,8 +106,10 @@ _DISTRO_CODENAME = {
     "ubuntu-23.04": "lunar", "ubuntu-23.10": "mantic", "ubuntu-24.04": "noble",
     "ubuntu-24.10": "oracular", "ubuntu-25.04": "plucky",
 }
+_UBUNTU_CODENAMES = {v for k, v in _DISTRO_CODENAME.items() if k.startswith("ubuntu-")}
 
 
+@functools.lru_cache(maxsize=200_000)
 def _v(scheme, s):
     # Parse with the scheme's OWN class only — no GenericVersion cross-fallback. The fallback let a
     # non-version value (e.g. an OSV "GIT" commit hash stored in `fixed`) parse as GenericVersion,
@@ -156,6 +159,22 @@ def is_vulnerable(scheme, installed, introduced, fixed, last_affected, status):
     return True                                   # affected/wont_fix, no upper bound
 
 
+def meets_fix(scheme, installed, fixed):
+    """True when the installed version is at or above the fix (rpm/deb also by version-release alone, the no-downgrade guard
+    of is_vulnerable). False when there is no fix or the versions can't be compared."""
+    if not fixed:
+        return False
+    iv, fx = _v(scheme, installed), _v(scheme, fixed)
+    if iv is None or fx is None:
+        return False
+    if not iv < fx:
+        return True
+    if scheme in ("rpm", "deb"):
+        hv, fv = _v(scheme, _strip_epoch(installed)), _v(scheme, _strip_epoch(fixed))
+        return hv is not None and fv is not None and hv >= fv
+    return False
+
+
 def parse_purl(purl):
     s = purl[4:] if purl.startswith("pkg:") else purl
     s, _, qs = s.partition("?")
@@ -164,7 +183,7 @@ def parse_purl(purl):
     # can delimit a version.
     at = s.rfind("@")
     if at > s.rfind("/"):
-        body, version = s[:at], s[at + 1:]
+        body, version = s[:at], unquote(s[at + 1:])      # glance percent-encodes + and : in versions
     else:
         body, version = s, ""
     parts = body.split("/")
@@ -377,6 +396,13 @@ def _suse_majsp(s):
     return (m.group(1), m.group(2)) if m else (None, None)
 
 
+def _suse_own_sp(lane, host_sp):
+    """True when the lane speaks about the host's own service pack (`sles16` is 16.0). Without a
+    known host major nothing is excluded."""
+    maj, sp = _suse_majsp(lane)
+    return not host_sp[0] or (maj, sp or "0") == (host_sp[0], host_sp[1] or "0")
+
+
 def _suse_family(lane, host_prod):
     """True when the SUSE release lane belongs to the host's product family. `sll*` (RHEL rebuild),
     `suse-manager-*`, `suse-microos*`, `leap*`, `ses*`, `caasp*`, openSUSE and Tumbleweed are
@@ -403,6 +429,22 @@ def _suse_scope(lane, fixed, host_prod, host_maj, host_cs):
     if fixed and host_cs and _suse_cs(fixed) != host_cs:
         return False
     return True
+
+
+_ESM_LANES = ("esm-infra", "esm-apps", "esm-infra-legacy")
+
+# The SUSE release lanes one package has rows for, read lane by lane from the index
+# idx_affected_pkg_rel (ecosystem, lower(package), release, source): a few hundred index probes
+# instead of reading every row of the package (kernel-default has 1.4 million).
+_SUSE_LANES_SQL = """
+WITH RECURSIVE t AS (
+  (SELECT release FROM affected WHERE ecosystem = 'rpm' AND lower(package) = %s AND source = 'suse'
+   AND release IS NOT NULL ORDER BY release LIMIT 1)
+  UNION ALL
+  SELECT (SELECT release FROM affected WHERE ecosystem = 'rpm' AND lower(package) = %s AND source = 'suse'
+          AND release > t.release ORDER BY release LIMIT 1)
+  FROM t WHERE t.release IS NOT NULL)
+SELECT release FROM t WHERE release IS NOT NULL"""
 
 
 def _lane(ptype, version, quals, release=None):
@@ -558,6 +600,21 @@ def _update_spelling_variant(key):
     return None
 
 
+def _framework_covers(required, lines, host):
+    """Does a .NET Framework row (family `required`, covering `lines`) apply to a component stamped with the family `host`?
+
+    An MSRC package often covers several lines ("3.5 AND 4.6.2/4.7/4.7.1/4.7.2"; the 2.0 and 3.0 CLRs ship inside the 3.5 package). A
+    scanner stamps the family of the installed line (4.7, 3.5.1, 2.0). Rows without a stored line list keep the exact comparison."""
+    host, required = str(host), str(required)
+    if not lines:
+        return host == required
+    # 4.8.1 is a product of its own next to 4.8: the 4.8 package does not cover a host stamped 4.8.1, it has its own package (and its own KB)
+    if any(host == line or (host.startswith(line + ".") and not (line == "4.8" and host.startswith("4.8.1"))) for line in lines):
+        return True
+    # the generic tail of a line family (4.6, 4.7) stands for the point releases the package names (4.6.2, 4.7.1, 4.7.2); 4.8 is a product of its own
+    return host.count(".") == 1 and host != "4.8" and any(line.startswith(host + ".") for line in lines)
+
+
 def _microsoft_applicability(source_data, host=None, component_metadata=None):
     """Return applicability evidence for one MSRC product row."""
     if not isinstance(source_data, dict):
@@ -588,7 +645,7 @@ def _microsoft_applicability(source_data, host=None, component_metadata=None):
     if required_framework:
         if not host_framework or host_framework == "unknown":
             unresolved.append("dotnet_framework_product")
-        elif str(required_framework) != str(host_framework):
+        elif not _framework_covers(required_framework, source_data.get("dotnet_framework_lines"), host_framework):
             return {"state": "incompatible", "source_data": source_data}
 
     required_arch = source_data.get("architecture")
@@ -643,7 +700,7 @@ def _candidate(hit) -> dict:
 
 
 def _cpe_verdict(installed, rows, version_normalizer=None, preserve_fixes=False,
-                 servicing_track=None):
+                 servicing_track=None, met=None, met_line=None):
     """rows for one CVE: (src, introduced, fixed, last, scheme, status, KB, applicability).
 
     Group by ``introduced`` (= one affected range). Within a group the host counts as
@@ -660,6 +717,8 @@ def _cpe_verdict(installed, rows, version_normalizer=None, preserve_fixes=False,
     one CVE instead of just the smallest representative; SQL Server remediation needs
     this to keep GDR and CU tracks separate.
     Returns [(src, status, fixed, fix_kb, scheme, applicability), …] or [].
+    A list given as ``met`` receives (fixed, fix_kb) of every range whose fix the host has reached; with ``met_line``
+    (major, minor) only a fix of that version line counts.
     """
     normalize = version_normalizer or (lambda value: value)
     # Track enforcement covers every SQL Server release whose GDR/CU build families are
@@ -716,6 +775,12 @@ def _cpe_verdict(installed, rows, version_normalizer=None, preserve_fixes=False,
                 else:
                     rep, _fv = ordered[0]
                     hits.append((rep[0], rep[5], rep[2], rep[6], scheme, rep[7]))
+            elif met is not None:
+                reached = [item for item in (track_fixes if track else fixes)
+                           if not iv < item[1] and (met_line is None or item[0][2].split(".")[:2] == met_line)]
+                if reached:
+                    best = max(reached, key=lambda item: item[1])[0]
+                    met.append((best[2], best[6]))
         elif lasts:
             if any(iv <= lv for _, lv in lasts):
                 rep = lasts[0][0]
@@ -982,7 +1047,7 @@ def _java_row(host_line, update_field, intro, fixed, last):
 
 
 def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
-              host=None, component_metadata=None):
+              host=None, component_metadata=None, patched=None):
     """Match a CPE 2.3 string (from a binary/registry cataloger) against the cpe lane."""
     key, cv = parse_cpe(cpe)
     version = version or cv
@@ -1003,10 +1068,17 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
         # .NET 5+ without its family in the CPE `other` field (binary scan): derive it from the
         # version like glance's registry reader does (10.0.5 → 10.0.0).
         component_metadata.setdefault("dotnet_framework_product", version.split(".")[0] + ".0.0")
+    if pkg == ".net_framework" and re.match(r"4\.8\.\d+", version) and int(version.split(".")[2]) >= 9000:
+        # the CLR of .NET Framework 4.8.1 is 4.8.9xxx (4.8 stays 4.8.3xxx-4.8.4xxx): a scanner that stamps the generic 4.8 on it
+        # must still meet the 4.8.1 rows, which MSRC publishes as a package of their own
+        component_metadata["dotnet_framework_product"] = "4.8.1"
     is_office = bool(_OFFICE_PRODUCT.fullmatch(pkg))
     office_train = _office_train(version) if is_office else None
     if pkg.startswith("windows_") and not host.get("windows_product"):
-        host["windows_product"] = pkg
+        # MSRC rows of an R2 release carry windows_product windows_server_2012_r2, while the CPE key
+        # keeps R2 in the update field (windows_server_2012 + r2): put it back, otherwise the
+        # applicability check calls every R2 row incompatible and an R2 host never matches anything.
+        host["windows_product"] = f"{pkg}_r2" if key.split(":")[6] == "r2" else pkg
     if pkg == 'sharepoint_server':
         # The generic CPE does not carry the 2016 / 2019 / Subscription identity. A partial or
         # marketing-year version cannot select an edition and must be "unknown", never compared
@@ -1080,10 +1152,59 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
                 (src, ctx["introduced"], ctx["fixed"], ctx["last_affected"], scheme,
                  ctx["status"], kb, applicability))
     normalizer = _sql_server_version_for_compare if fam == "sql_server" else None
-    return {cid: hits for cid, rows in by_cve.items()
-            if (hits := _cpe_verdict(
-                version, rows, normalizer, fam == "sql_server", servicing_track,
-            ))}
+    # .NET Framework: 2.0, 3.0, 3.5 and 4.x are numbered on their own and MSRC names the fix of the line whose files changed.
+    # "3.0 is higher than a 2.0 fix" says nothing, so a fix only counts as reached within its own line.
+    met_line = version.split(".")[:2] if pkg == ".net_framework" else None
+    findings = {}
+    for cid, rows in by_cve.items():
+        met = []
+        hits = _cpe_verdict(version, rows, normalizer, fam == "sql_server", servicing_track, met=met, met_line=met_line)
+        if not hits:
+            hits = _uncertified(version, rows, normalizer, fam == "sql_server", servicing_track, met_line)
+        if hits:
+            findings[cid] = hits
+        elif met and patched is not None:
+            if _platform_unconfirmed(version, rows, normalizer, fam == "sql_server", servicing_track, met_line):
+                patched.setdefault(cid, (None, None))        # neither patched nor open: unknown
+            else:
+                patched[cid] = met[-1]
+    if not fam and not java:
+        _mark_unreleased_fixes(findings, by_cve)
+    return findings
+
+
+def _uncertified(version, rows, normalizer, preserve_fixes, servicing_track, met_line):
+    """The open hits of a component that only a fix of unconfirmed applicability would clear, else [].
+
+    A row whose product, channel or edition the host did not tell (state "unknown") must not clear a
+    fix that certainly applies: a Windows Server 2025 without edition data is not patched by the lower
+    hotpatch build. A build that is exactly such a fix build exists only through that channel and
+    counts. With no row certain at all, every one of them has to be reached."""
+    def certain(row):
+        return row[-1].get("state", "applicable") == "applicable"
+
+    unsure = [r for r in rows if not certain(r)]
+    if not unsure or any(r[2] == version for r in unsure):
+        return []
+    sure = [r for r in rows if certain(r)]
+    hits = []
+    for group in ([sure] if sure else [[r] for r in unsure]):
+        hits += _cpe_verdict(version, group, normalizer, preserve_fixes, servicing_track, met_line=met_line)
+    return hits
+
+
+def _platform_unconfirmed(version, rows, normalizer, preserve_fixes, servicing_track, met_line):
+    """True when only the exemption for an exact fix build keeps a CVE closed although the platform of
+    that build (Windows product, .NET family) is unknown and another candidate fix is not reached."""
+    def certain(row):
+        return row[-1].get("state", "applicable") == "applicable"
+
+    exact = [r for r in rows if r[2] == version]
+    platform = {"windows_product", "dotnet_framework_product"}
+    if not exact or any(certain(r) or not platform & set(r[-1].get("unresolved", ())) for r in exact):
+        return False
+    return any(_cpe_verdict(version, [r], normalizer, preserve_fixes, servicing_track, met_line=met_line)
+               for r in rows if not certain(r))
 
 
 def is_third_party_build(purl):
@@ -1099,15 +1220,16 @@ def is_third_party_build(purl):
 
 
 def match(conn, purl, version=None, release=None, curations=None, servicing_track=None,
-          host=None, component_metadata=None):
-    """Return {cve_id: [(source, status, fixed, fix_kb, scheme), …]} for the vulnerable hits."""
+          host=None, component_metadata=None, patched=None):
+    """Return {cve_id: [(source, status, fixed, fix_kb, scheme), …]} for the vulnerable hits.
+    A dict given as ``patched`` receives {cve_id: (fixed, fix_kb)} for CVEs whose fix the installed version has reached."""
     if is_third_party_build(purl):
         return {}                                   # no distro rules for a third-party build
     if curations is None:
         curations = load_curations(conn)
     if purl.startswith("cpe:"):
         return match_cpe(conn, purl, version, curations, servicing_track,
-                         host=host, component_metadata=component_metadata)
+                         host=host, component_metadata=component_metadata, patched=patched)
     ptype, name, pv, quals, namespace = parse_purl(purl)
     version = version or pv
     if not version:
@@ -1128,23 +1250,25 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     binary = (unquote(purl.split("?", 1)[0].split("@", 1)[0].rsplit("/", 1)[-1]).lower()
               if ptype in ("rpm", "deb") else None)
     primary = binary or name.lower()
-    source_pkg = (quals.get("upstream") or "").lower()
+    # `name` is the upstream source as parse_purl normalised it: Ubuntu's signed kernels carry
+    # upstream=linux-signed, but the advisories are keyed on `linux`.
+    source_pkg = name.lower() if quals.get("upstream") else ""
     # SUSE/SLE hosts get their own lane (codestream + support-line scoping below); they are not part
     # of the RHEL-family elN pool and must never be vendor-scoped to it.
     suse = ptype == "rpm" and _is_suse(release or quals.get("distro"), namespace, version)
     host_cs = _suse_cs(version) if suse else None
     _hd = (release or quals.get("distro") or namespace or "").lower()
     host_prod = "sled" if _hd.startswith("sled") else "sles"
-    host_maj = _suse_majsp(release or quals.get("distro") or "")[0] if suse else None
+    host_sp = _suse_majsp(release or quals.get("distro") or "") if suse else None
+    host_maj = host_sp[0] if suse else None
     # rpm: scope the shared elN pool to the host's own vendor (+ RH baseline) so a clone's
     # vendor-specific rows (Oracle ksplice, …) don't leak in. Unknown vendor → None → no filter.
     sources = _rpm_sources(release or quals.get("distro"), namespace) if (ptype == "rpm" and not suse) else None
     base = ("SELECT cve_id, source, release, introduced, fixed, last_affected, "
             "version_scheme, status, status_raw, module_stream FROM affected "
             "WHERE ecosystem = %s AND lower(package) = %s ")
-    if suse:                                         # SUSE → fetch its own rows; never the RHEL-
-        #   rebuild `sll*` product nor the release-less noise. Precise scoping is done per-row below.
-        tail, extra = "AND source = 'suse' AND release IS NOT NULL AND release NOT LIKE 'sll%%'", ()
+    if suse:                                         # SUSE → its own rows, see _fetch
+        tail, extra = "", ()
     elif isinstance(rel, list):                     # rpm → match the major + minor streams
         if _RHEL_ASSUME_LATEST_MINOR:               # central switch: whole major, every minor line
             # rel[0] is the base `elN` stream (always first from _el_streams); split_part keeps every
@@ -1154,18 +1278,38 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
             tail, extra = "AND release = ANY(%s)", (rel,)
         if sources is not None:                     # scope to the host's vendor (+ RH baseline)
             tail, extra = tail + " AND source = ANY(%s)", extra + (sources,)
+    elif ptype == "deb" and rel in _UBUNTU_CODENAMES:
+        # After the end of standard support Ubuntu publishes in its ESM lanes (esm-infra/focal, …).
+        tail, extra = "AND release = ANY(%s)", ([rel] + [f"{lane}/{rel}" for lane in _ESM_LANES],)
     else:                                           # deb / ecosystem → exact release or NULL
         tail, extra = "AND (release = %s OR (%s::text IS NULL AND release IS NULL))", (rel, rel)
     sql = base + tail
 
     def _fetch(pkg):
+        """(rows, known). `known`: the package has rows at all, also when none is in the host's scope."""
         with conn.cursor() as cur:
-            cur.execute(sql, (eco, pkg) + extra)
-            return cur.fetchall()
+            if not suse:
+                cur.execute(sql, (eco, pkg) + extra)
+                found = cur.fetchall()
+                return found, bool(found)
+            # SUSE has a row per product and service pack (kernel-default: 1.4 million). Ask only for
+            # the rows the checks below keep: lanes of the host's product family and major; of those a
+            # fix on the host's codestream, and a statement without a fix only for the host's own
+            # service pack. Never the RHEL rebuild `sll*` nor rows without a release.
+            cur.execute(_SUSE_LANES_SQL, (pkg, pkg))
+            lanes = [r[0] for r in cur.fetchall() if not r[0].startswith("sll")]
+            major = [lane for lane in lanes if _suse_scope(lane, None, host_prod, host_maj, host_cs)]
+            if not major:
+                return [], bool(lanes)
+            own = [lane for lane in major if _suse_own_sp(lane, host_sp)]
+            fix, like = ("fixed IS NOT NULL AND fixed LIKE %s", (f"%-{host_cs}.%",)) if host_cs else ("fixed IS NOT NULL", ())
+            cur.execute(base + "AND source = 'suse' AND release = ANY(%s) AND ((release = ANY(%s) AND "
+                        f"(fixed IS NULL OR status = 'not_affected')) OR ({fix}))", (eco, pkg, major, own) + like)
+            return cur.fetchall(), True
 
-    rows = _fetch(primary)
-    if not rows and source_pkg and source_pkg != primary:
-        rows = _fetch(source_pkg)        # source fallback (deb; or an rpm binary OVAL didn't test)
+    rows, known = _fetch(primary)
+    if not known and source_pkg and source_pkg != primary:
+        rows, _ = _fetch(source_pkg)     # source fallback (deb; or an rpm binary OVAL didn't test)
     host_var = _variant(version)         # fips/ksplice host only compares to its own variant's fixes
     # AppStream module stream (nodejs:18, php:8.0) from glance's `rpmmod` qualifier. The streams are
     # parallel, independently maintained lines — a host on nodejs:10 must NOT be flagged against a
@@ -1182,12 +1326,21 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     # CVE-2026-4176 is affected on `perl` yet not_affected on every perl sub-module. Honour it so those
     # bystanders (which carry only an unbounded "affected", no fix) are not flagged; a real fix row is
     # untouched (a shipped fix already means the code was there).
-    not_affected = {r[0] for r in rows if r[7] == "not_affected"}   # r[0]=cve_id, r[7]=status
+    # SUSE rows cover every product and service pack of a package, and a statement speaks only for its
+    # own one: a "not affected" or an open "affected" for SP5 says nothing about SP7.
+    not_affected = {r[0] for r in rows if r[7] == "not_affected"                   # r[0]=cve_id, r[7]=status
+                    and (not suse or (_suse_family(r[2], host_prod) and _suse_own_sp(r[2], host_sp)))}   # r[2]=release
     # SUSE: a host that MEETS a reachable fix (its build >= a same-codestream fix) is patched, even
     # when the base lane also carries a fix-less `known_affected` for that CVE (base support ended,
     # LTSS shipped the fix). Collect those CVEs so the open `affected` rows in the loop don't
     # re-flag an already-patched host.
     suse_patched = set()
+    # Ubuntu likewise: a host that reaches an ESM fix is not re-flagged by an open standard-lane row.
+    esm_patched = set()
+    if ptype == "deb":
+        for r in rows:
+            if r[4] and str(r[2]).startswith("esm") and meets_fix(r[6], version, r[4]):
+                esm_patched.add(r[0])
     if suse:
         for r in rows:
             if not r[4] or not _suse_scope(r[2], r[4], host_prod, host_maj, host_cs):
@@ -1195,6 +1348,13 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
             hv, fv = _v(r[6], _strip_epoch(version)), _v(r[6], _strip_epoch(r[4]))   # r[6]=scheme
             if hv is not None and fv is not None and hv >= fv:
                 suse_patched.add(r[0])
+    # RHEL: a minor-line build (.elN_M) that reaches every fix its OWN line has for a CVE carries that fix. A higher
+    # build number on another minor line (matched under MATCH_RHEL_ASSUME_LATEST_MINOR) must not re-flag it.
+    tag = _DIST.search(version or "") if ptype == "rpm" and not suse else None
+    own_line = f"el{tag.group(1)}" if tag and "_" in tag.group(1) else None
+    own_met, own_open = {}, set()             # cve_id -> highest own-line fix reached / cve_ids with one not reached
+    ora_met, ora_open = set(), set()          # the same for the fixes Oracle names itself
+    ruled = {}                                # cve_id -> open hits a curation rule shaped: never settled away
     findings = {}
     for cid, src, rel_row, intro, fixed, last, scheme, status, sraw, mstream in rows:
         if sraw in _SKIP_RAW:            # deprioritised vendor fix-state (Red Hat "Fix deferred")
@@ -1208,8 +1368,12 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
         if suse:
             if not _suse_scope(rel_row, fixed, host_prod, host_maj, host_cs):
                 continue                 # foreign SUSE product / major / codestream
+            if fixed is None and not _suse_own_sp(rel_row, host_sp):
+                continue                 # open statement about another service pack
             if status == "affected" and fixed is None and cid in suse_patched:
                 continue                 # base "known_affected" but host meets an LTSS/SAP fix
+        if status == "affected" and fixed is None and cid in esm_patched:
+            continue
         ctx = _curate(cid, {"coord": "purl", "ecosystem": eco, "package": primary, "cpe23": None,
                             "release": rel_row, "source": src, "status": status,
                             "fixed": fixed, "introduced": intro, "last_affected": last}, curations)
@@ -1217,8 +1381,44 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
             continue                                              # suppressed by a curation rule
         if ctx["status"] == "affected" and ctx["fixed"] is None and cid in not_affected:
             continue                     # VEX not_affected overrides the co-rebuild "affected"
+        # the minor line a row belongs to: named by its fix (Oracle files its own el9_N fixes under "el9"), else by its release
+        fix_tag = _DIST.search(ctx["fixed"] or "")
+        line = f"el{fix_tag.group(1)}" if fix_tag and "_" in fix_tag.group(1) else rel_row
+        if own_line and line == own_line and ctx["fixed"] and ctx["status"] not in _SKIP:
+            # Oracle files its own fixes under the major release (inherited Red Hat rows under the minor one). It
+            # names several builds for one CVE, so reaching one of them is enough, and a host running Red Hat's
+            # build (no .0.N) has what Oracle's rebuild of that build contains.
+            oracle = src == "oracle" and "_" not in (rel_row or "")
+            wanted = ctx["fixed"]
+            if oracle and not _ORACLE_REBUILD.search(version):
+                wanted = _ORACLE_REBUILD.sub(r"\1", wanted)
+            if not meets_fix(scheme, version, wanted):
+                (ora_open if oracle else own_open).add(cid)
+            else:
+                if oracle:
+                    ora_met.add(cid)
+                if cid not in own_met or _v(scheme, ctx["fixed"]) > _v(scheme, own_met[cid][0]):
+                    own_met[cid] = (ctx["fixed"], scheme)
+        elif (own_line and src == "oracle" and "_" not in (rel_row or "") and "_" in line and ctx["fixed"]
+              and ctx["status"] not in _SKIP and meets_fix(scheme, version, ctx["fixed"])):
+            ora_met.add(cid)                  # an Oracle build of an earlier line is reached: it counts as well
         if is_vulnerable(scheme, version, ctx["introduced"], ctx["fixed"], ctx["last_affected"], ctx["status"]):
-            findings.setdefault(cid, []).append((src, ctx["status"], ctx["fixed"], None, scheme))
+            hit = (src, ctx["status"], ctx["fixed"], None, scheme)
+            findings.setdefault(cid, []).append(hit)
+            if (ctx["status"], ctx["fixed"], ctx["introduced"], ctx["last_affected"]) != (status, fixed, intro, last):
+                ruled.setdefault(cid, []).append(hit)
+        elif patched is not None and ctx["status"] not in _SKIP and meets_fix(scheme, version, ctx["fixed"]):
+            # several lines can be reached (el8_4 … el8_10): name the highest, not whichever row came last
+            if cid not in patched or patched[cid][0] is None or _v(scheme, ctx["fixed"]) > _v(scheme, patched[cid][0]):
+                patched[cid] = (ctx["fixed"], None)
+    for cid, (fix, _) in own_met.items():
+        if cid not in own_open and (cid not in ora_open or cid in ora_met):
+            if cid in ruled:                      # what a person ruled open stays open
+                findings[cid] = ruled[cid]
+                continue
+            findings.pop(cid, None)
+            if patched is not None:
+                patched.setdefault(cid, (fix, None))
     return findings
 
 
@@ -1229,7 +1429,72 @@ def _kb_num(kb):
     return int(m.group(0)) if m else -1
 
 
-def _legacy_remediation(findings: dict, by_kb: bool = False):
+_FIX_STREAM = re.compile(r"\.el(\d+)_(\d+)(?![\d])", re.I)
+
+
+def _host_el(component):
+    """(major, minor) of an rpm host from the distro= qualifier of its purl (redhat-9.8 → (9, 8)),
+    or None when the purl carries no RHEL-family distro with a minor."""
+    if not (component or "").startswith("pkg:rpm/"):
+        return None
+    try:
+        _, _, _, quals, _ = parse_purl(component)
+    except Exception:
+        return None
+    m = _RPM_DISTRO.match(quals.get("distro") or "")
+    return (int(m.group(1)), int(m.group(2))) if m and m.group(2) else None
+
+
+_PRERELEASE_FIX = re.compile(r"^(\d+)\.(\d+)\.\d+[-.]?(?:a|b|rc|alpha|beta|dev|pre)\d*$", re.I)
+_PATCH_FIX = re.compile(r"^(\d+)\.(\d+)\.([1-9]\d*)$")
+
+
+def _mark_unreleased_fixes(findings, by_cve):
+    """Flag hits whose fix is a pre-release or lies in a release line that has no release yet.
+
+    A CVE record may name the fix of the development branch (python 3.16.0 while 3.16 only has alphas) for
+    every version below it. No installed version can take that fix, and recommending it makes the whole
+    component "upgrade to an unreleased version". A line counts as unreleased when its own fixes include a
+    pre-release (3.16.0a2) and none is a patch release (3.16.1). Without that evidence nothing is flagged, so
+    a product numbered differently behaves as before. The CVE keeps its fix; only the hit carries
+    ``unreleased_fix`` and ``remediation`` skips it."""
+    pre, released = set(), set()                  # a pre-release fix (3.15.0a6) is never a target either
+    for rows in by_cve.values():
+        for r in rows:
+            if r[5] in _SKIP or not r[2]:
+                continue
+            m = _PRERELEASE_FIX.match(r[2])
+            if m:
+                pre.add((m.group(1), m.group(2)))
+            m = _PATCH_FIX.match(r[2])
+            if m:
+                released.add((m.group(1), m.group(2)))
+    unreleased = pre - released
+    for cve, hits in findings.items():
+        marked = []
+        for h in hits:
+            m = re.match(r"^(\d+)\.(\d+)\.\d+", h[2] or "")
+            if _PRERELEASE_FIX.match(h[2] or "") or (m and (m.group(1), m.group(2)) in unreleased):
+                h = (*h[:5], {**(h[5] or {}), "unreleased_fix": True})
+            marked.append(h)
+        findings[cve] = marked
+
+
+def _not_newer_stream(hits, host_el):
+    """Drop fixes that live in a RHEL minor stream NEWER than the host's own minor (a RHEL 9.8 host
+    is not asked to take an el9_9 build); a CVE that is only fixed in a newer stream keeps it."""
+    if not host_el:
+        return hits
+    keep = []
+    for h in hits:
+        m = _FIX_STREAM.search(h[2] or "")
+        if m and int(m.group(1)) == host_el[0] and int(m.group(2)) > host_el[1]:
+            continue
+        keep.append(h)
+    return keep or hits
+
+
+def _legacy_remediation(findings: dict, by_kb: bool = False, host_el=None):
     """The single highest fix that closes a matched component's fixable CVEs, and which CVE
     demands it — so a caller can say "upgrade to X → closes N". `findings` is the dict match()
     returns ({cve: [(src, status, fixed, fix_kb, scheme), …]}).
@@ -1257,7 +1522,8 @@ def _legacy_remediation(findings: dict, by_kb: bool = False):
                 if candidate not in ambiguous:
                     ambiguous.append(candidate)
             continue
-        cand = [h for h in applicable if h[2]]              # applicable hits with a fix
+        # a fix that exists only in a release line without a release cannot be taken: no fix here
+        cand = _not_newer_stream([h for h in applicable if h[2] and not (h[5] or {}).get("unreleased_fix")], host_el)
         if not cand:
             unfixed += 1
             continue
@@ -1348,7 +1614,7 @@ def remediation(findings: dict, component=None, version=None, preferred_track=No
         # KB number instead of the build string (parse_cpe folds .net / .net_core → .net_framework).
         by_kb = bool(component and component.startswith("cpe:")
                      and (parse_cpe(component)[0] or "").split(":")[4:5] == [".net_framework"])
-        return _legacy_remediation(findings, by_kb=by_kb)
+        return _legacy_remediation(findings, by_kb=by_kb, host_el=_host_el(component))
 
     by_track = {track: _sql_server_track_remediation(findings, track) for track in ("gdr", "cu")}
     inferred_track = _sql_server_track(installed_version)

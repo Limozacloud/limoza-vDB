@@ -385,6 +385,9 @@ CREATE INDEX IF NOT EXISTS idx_affected_pkg  ON affected (ecosystem, package);
 -- the matcher looks up case-insensitively (rpm/deb names are mixed-case: NetworkManager, …);
 -- a plain (ecosystem, package) index can't serve lower(package), so add the functional form.
 CREATE INDEX IF NOT EXISTS idx_affected_pkg_lower ON affected (ecosystem, lower(package));
+-- the matcher asks for one package on given releases; SUSE and the RHEL family share package names,
+-- so without the release in the index every lookup reads all rows of the package
+CREATE INDEX IF NOT EXISTS idx_affected_pkg_rel ON affected (ecosystem, lower(package), release, source);
 
 -- ── LVE: local (user-defined) vulnerability entries ───────────────────────────
 -- Custom vuln records — the SOURCE OF TRUTH for things not in any public feed
@@ -638,3 +641,74 @@ LANGUAGE sql STABLE AS $fn$
   FROM jsonb_array_elements(coalesce(cve_history(c), '[]'::jsonb)) e
   WHERE e->>'event' NOT IN ('advisory_published', 'advisory_updated');
 $fn$;
+
+-- ── asynchronous bulk match jobs (ingest/match_jobs.py) ──────────────────────
+CREATE TABLE IF NOT EXISTS match_job (
+    id          UUID PRIMARY KEY,
+    total       INTEGER NOT NULL,
+    host        JSONB,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS match_job_chunk (
+    job_id      UUID NOT NULL REFERENCES match_job(id) ON DELETE CASCADE,
+    chunk_no    INTEGER NOT NULL,
+    start_idx   INTEGER NOT NULL,
+    components  JSONB NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','done','failed')),
+    results     JSONB,
+    error       TEXT,
+    claimed_at  TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    PRIMARY KEY (job_id, chunk_no)
+);
+CREATE INDEX IF NOT EXISTS idx_match_job_chunk_queued ON match_job_chunk (job_id, chunk_no) WHERE status = 'queued';
+
+-- ── stored /match answers (ingest/match_cache.py) ───────────────────────────
+-- One row per component the callers ask for. Served while data_version is the current one, computed
+-- again by `vdb match-warm` after the daily import. result is TEXT, not JSONB: the answer goes out
+-- exactly as it was computed, key order included.
+-- status = 'unknown' is the list of what the VDB cannot assess yet; reason says why, vendor who built
+-- the package when it is not the distribution's own (a source to connect, or a name to map).
+CREATE TABLE IF NOT EXISTS match_result (
+    key          TEXT PRIMARY KEY,                     -- sha1(identifier NUL version)
+    component    TEXT NOT NULL,                        -- the component as sent (JSON), to compute it again
+    data_version TEXT NOT NULL,
+    result       TEXT NOT NULL,                        -- the result row of /match (JSON)
+    computed_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_asked   DATE NOT NULL DEFAULT current_date,
+    status       TEXT,                                 -- vulnerable | compliant | unknown
+    reason       TEXT,                                 -- why unknown, e.g. third_party_build
+    package      TEXT,                                 -- name as the host reports it (cpe: vendor:product)
+    vendor       TEXT                                  -- builder of a package that is not the distribution's own
+);
+CREATE INDEX IF NOT EXISTS idx_match_result_unknown ON match_result (vendor, package) WHERE status = 'unknown';
+-- counts the changes made through the API (/add-cve, /lve, /curation); part of the data version
+CREATE TABLE IF NOT EXISTS match_epoch (
+    id  INTEGER PRIMARY KEY CHECK (id = 1),
+    n   BIGINT NOT NULL
+);
+
+-- ── CVE watcher (ingest/watch.py, GET /watch) ───────────────────────────────
+CREATE TABLE IF NOT EXISTS watch_cve (
+    cve_id       TEXT PRIMARY KEY,
+    title        TEXT,
+    description  TEXT,
+    score        REAL,
+    kev          BOOLEAN NOT NULL DEFAULT false,
+    rule         TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('candidate','pending','skipped')),
+    published    TIMESTAMPTZ,
+    first_seen   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_watch_cve_updated ON watch_cve (updated_at);
+CREATE TABLE IF NOT EXISTS watch_release (
+    tag      TEXT PRIMARY KEY,
+    cves     INTEGER NOT NULL,
+    read_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS watch_state (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    last_run     TIMESTAMPTZ NOT NULL,
+    releases     INTEGER NOT NULL
+);

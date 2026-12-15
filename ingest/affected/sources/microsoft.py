@@ -72,6 +72,42 @@ _ROLLING_MAJOR = ("visual_studio_code", "edge")
 _BUILD_LIST_SEP = re.compile(r"\s*(?:&|;|,|\band\b)\s*", re.IGNORECASE)
 
 
+# .NET Framework packages list one build per CLR in a remediation ("2.0.50727.8990 AND 4.7.4152.0": the 3.5 package carries the
+# 2.0 CLR, the 4.x package its own). Each build is its own affected range, scoped by its major.minor (2.0, 3.0, 4.7, 4.8 ...).
+_DOTNET_CLR_BUILD = re.compile(r"^(?:2\.0\.50727|3\.0\.30729|3\.5\.30729|4\.\d+\.\d+)\.\d+$")
+
+
+def _is_481_clr(build: str) -> bool:
+    """True for a CLR build of .NET Framework 4.8.1 (4.8.9xxx and above; the 4.8 CLR stays 4.8.3xxx-4.8.4xxx)."""
+    p = (build or "").split(".")
+    return len(p) >= 3 and p[0] == "4" and p[1] == "8" and p[2].isdigit() and int(p[2]) >= 9000
+
+
+def _norm_builds(fb: str, product: str) -> list:
+    """All comparable builds of one MSRC FixedBuild: one per CLR for the .NET Framework, otherwise the single build of _norm_build."""
+    fb = (fb or "").strip()
+    if product in _DOTNET_PRODUCTS and _BUILD_LIST_SEP.search(fb):
+        out = []
+        for part in (x for x in _BUILD_LIST_SEP.split(fb) if x):
+            if _DOTNET_CLR_BUILD.match(part) and part not in out:
+                out.append(part)
+        return out
+    one = _norm_build(fb, product)
+    return [one] if one else []
+
+
+def _framework_lines(product_name: str) -> list:
+    """The .NET Framework lines an MSRC product name covers: "... Framework 3.5 AND 4.6.2/4.7/4.7.1/4.7.2 on Windows Server 2016" -> 3.5, 4.6.2, 4.7, 4.7.1, 4.7.2
+    (+ 2.0 and 3.0, which ship inside the 3.5 package); [] when the name is no .NET Framework package."""
+    m = re.search(r"\.NET Framework ([0-9][0-9A-Za-z./ ]*?) on ", product_name or "", re.IGNORECASE)
+    if not m:
+        return []
+    lines = [x for x in re.split(r"\s+AND\s+|\s*/\s*", m.group(1), flags=re.IGNORECASE) if x]
+    if "3.5" in lines:
+        lines += [x for x in ("2.0", "3.0") if x not in lines]
+    return lines
+
+
 def _norm_build(fb: str, product: str):
     """MSRC FixedBuild → a comparable build, or None when it isn't build-matchable.
 
@@ -161,6 +197,7 @@ def _source_data(product: dict, remediation: dict) -> Json:
         "raw_cpe": product["raw_cpe"],
         "product_version": product["source_version"],
         "dotnet_framework_product": framework_product,
+        "dotnet_framework_lines": _framework_lines(product_name) or None,
         "windows_product": _platform_from_name(product_name),
         "architecture": _architecture_from_name(product_name),
         "windows_installation_type": (
@@ -199,34 +236,41 @@ def _doc_rows(doc: dict):
                 if not product:
                     continue
                 cpe = product["cpe"]
-                fb = _norm_build(fb_raw, cpe.split(":")[4])
-                if fb is None:           # URL (C2R auto-update) / non-build → not matchable, drop
-                    continue
-                # Product IDs can share a CPE/build while differing by architecture,
-                # installation type, or servicing applicability. Keep those variants.
-                key = (cpe, fb, product["product_id"])
-                if key in seen:
-                    continue
-                seen.add(key)
-                # scope to this build lineage so a different scheme under the same product
-                # can't cross-match (e.g. Office-for-Mac 16.55.x vs Windows-Office 16.0.x: a
-                # 16.0 host is below the 16.55 `introduced` and is skipped). Releases are keyed
-                # by major.minor (Office 16.0, SQL 15.0, Exchange 15.2) — EXCEPT the SQL drivers,
-                # whose release line is the major alone (ODBC 17.x, 18.x; .10 is a patch, not a
-                # release), so major.minor would wrongly drop e.g. a 17.5 host below a 17.10 fix.
-                prod = cpe.split(":")[4]
-                if prod in _ROLLING_FULL:
-                    intro = "0"                       # monotonic single line → fully cumulative
-                elif prod in _ROLLING_MAJOR:
-                    intro = fb.split(".")[0]          # mixed schemes → cumulative WITHIN the major
-                else:
-                    n = 1 if ("odbc_driver" in prod or "ole_db_driver" in prod) else 2
-                    intro = ".".join(fb.split(".")[:n])
-                yield row(cve_id=cid, coord="cpe", cpe23=cpe, package=cpe.split(":")[4],
-                          introduced=intro, fixed=fb, fix_kb=kb, version_scheme="generic",
-                          status=st.FIXED, status_raw=sub,
-                          source=SOURCE, status_source="own", origin=ORIGIN,
-                          source_data=_source_data(product, r))
+                for fb in _norm_builds(fb_raw, cpe.split(":")[4]):    # empty: URL (C2R auto-update) / non-build → not matchable, dropped
+                    # Product IDs can share a CPE/build while differing by architecture,
+                    # installation type, or servicing applicability. Keep those variants.
+                    key = (cpe, fb, product["product_id"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    # scope to this build lineage so a different scheme under the same product
+                    # can't cross-match (e.g. Office-for-Mac 16.55.x vs Windows-Office 16.0.x: a
+                    # 16.0 host is below the 16.55 `introduced` and is skipped). Releases are keyed
+                    # by major.minor (Office 16.0, SQL 15.0, Exchange 15.2) — EXCEPT the SQL drivers,
+                    # whose release line is the major alone (ODBC 17.x, 18.x; .10 is a patch, not a
+                    # release), so major.minor would wrongly drop e.g. a 17.5 host below a 17.10 fix.
+                    prod = cpe.split(":")[4]
+                    if prod in _ROLLING_FULL:
+                        intro = "0"                       # monotonic single line → fully cumulative
+                    elif prod in _ROLLING_MAJOR:
+                        intro = fb.split(".")[0]          # mixed schemes → cumulative WITHIN the major
+                    else:
+                        n = 1 if ("odbc_driver" in prod or "ole_db_driver" in prod) else 2
+                        intro = ".".join(fb.split(".")[:n])
+                        # a 4.x build of a package that names several lines ("4.6.2/4.7/4.7.1/4.7.2") covers all of them: the range starts at the lowest
+                        four = [l for l in _framework_lines(product["product_name"]) if l.startswith("4.")]
+                        if prod in _DOTNET_PRODUCTS and fb.startswith("4.") and four:
+                            # one range per CLR line: the 4.8.1 CLR is 4.8.9xxx, the 4.8 CLR 4.8.4xxx. A package can name builds of both ("4.8.4802.0 AND 4.8.9334.0"); they
+                            # are two lines, not two fix tracks, so they must not share a range (a host that reaches the lower build would count as patched)
+                            if _is_481_clr(fb):
+                                intro = "4.8.9000"
+                            else:
+                                intro = min((".".join(l.split(".")[:2]) for l in four), key=_build_key)
+                    yield row(cve_id=cid, coord="cpe", cpe23=cpe, package=cpe.split(":")[4],
+                              introduced=intro, fixed=fb, fix_kb=kb, version_scheme="generic",
+                              status=st.FIXED, status_raw=sub,
+                              source=SOURCE, status_source="own", origin=ORIGIN,
+                              source_data=_source_data(product, r))
 
 
 def _derive_sql_tracks(rows: list) -> list:

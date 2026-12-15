@@ -39,11 +39,16 @@ def _split_nvr(s: str):
     """'cluster-md-kmp-default-6.4.0-150700.53.34.1' → ('cluster-md-kmp-default',
     '6.4.0-150700.53.34.1') ; 'kernel-source-azure' → ('kernel-source-azure', None).
 
-    SUSE multilib variants are named `<pkg>-32bit` / `-64bit`, and that arch token begins with a
-    digit — so the naive split captures `32bit-<version>` as the version and folds the variant into
-    the base package under a malformed EVR (`libopenssl1_1-32bit-1.1.1d-…` → name `libopenssl1_1`,
-    version `32bit-1.1.1d-…`). Such a version sorts ABOVE every real build, so it becomes a bogus
-    remediation and false-positives even a fully-patched host. Keep the arch token on the name."""
+    A SUSE package id is ``<name>-<version>-<release>``, so the version starts at the SECOND-TO-LAST
+    dash. Splitting at the first ``-<digit>`` is wrong for every name that has a digit segment of its
+    own: ``libusb-1_0-0-1.0.20-7.3.1`` became name ``libusb`` / version ``1_0-0-1.0.20-7.3.1`` and
+    ``typelib-1_0-NMClient-1_0-1.0.12-13.17.1`` became ``typelib`` — the fix was stored under a package
+    nobody asks for (and, for ``libpng16-16``/``-32bit`` variants, under a version that sorts above every
+    real build). The multilib ``-32bit``/``-64bit`` suffix is part of the name and falls out of the
+    same rule. An id with no ``<version>-<release>`` tail keeps the old first-``-<digit>`` split."""
+    parts = s.split("-")
+    if len(parts) >= 3 and parts[-2][:1].isdigit() and (parts[-1][:1].isdigit() or "." in parts[-1]):
+        return "-".join(parts[:-2]), "-".join(parts[-2:])
     m = re.match(r"^(.+?)-(\d.*)$", s)
     if not m:
         return s, None

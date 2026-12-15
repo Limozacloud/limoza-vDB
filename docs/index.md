@@ -40,7 +40,6 @@ advisory say (L2), and which downstream distros / ecosystems shipped a fix (L3)?
 - **[Data sources](datasources/index.md)** — per-source feeds, field mappings, and schema coverage.
 - **[Advisory tiers (L1–L3)](advisory-tiers.md)** — the tiered advisory view for one CVE.
 - **[GraphQL examples](graphql-example-queries.md)** — ready-to-run queries.
-- **[MCP server](running/mcp.md)** — Model Context Protocol server for LLM clients.
 - **[Documentation conventions](datasource_blueprint.md)** — how to document a new source.
 
 For installation and the full CLI reference, see [Running limoza-vDB](running/docker.md).
