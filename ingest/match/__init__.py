@@ -686,6 +686,11 @@ def _microsoft_applicability(source_data, host=None, component_metadata=None):
     }
 
 
+def _unreleased_fix(hit) -> bool:
+    """A hit marked by ``_mark_unreleased_fixes``; purl hits have no applicability field."""
+    return len(hit) > 5 and bool((hit[5] or {}).get("unreleased_fix"))
+
+
 def _hit_state(hit) -> str:
     return hit[5].get("state", "applicable") if len(hit) > 5 and hit[5] else "applicable"
 
@@ -1523,7 +1528,7 @@ def _legacy_remediation(findings: dict, by_kb: bool = False, host_el=None):
                     ambiguous.append(candidate)
             continue
         # a fix that exists only in a release line without a release cannot be taken: no fix here
-        cand = _not_newer_stream([h for h in applicable if h[2] and not (h[5] or {}).get("unreleased_fix")], host_el)
+        cand = _not_newer_stream([h for h in applicable if h[2] and not _unreleased_fix(h)], host_el)
         if not cand:
             unfixed += 1
             continue
