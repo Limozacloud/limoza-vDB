@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/Limozacloud/limoza-vDB/compare/v1.0.0...v1.0.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **match:** remediation failed for purl hits ([#91](https://github.com/Limozacloud/limoza-vDB/issues/91)) ([1e033da](https://github.com/Limozacloud/limoza-vDB/commit/1e033daedec21985809530fe0e2e1e699b197bc1))
+
 ## [1.0.0](https://github.com/Limozacloud/limoza-vDB/compare/v0.5.0...v1.0.0) (2026-12-15)
 
 
