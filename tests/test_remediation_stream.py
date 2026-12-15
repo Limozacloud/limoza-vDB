@@ -82,3 +82,12 @@ def test_a_prerelease_fix_is_never_the_target():
     _mark_unreleased_fixes(findings, by_cve)
     rem = remediation(findings, component=PY, version="3.12.3")
     assert (rem["fixed"], rem["closes"], rem["unfixed"]) == ("3.12.14", 1, 1)
+
+
+def test_purl_hits_without_applicability_field_still_get_a_remediation():
+    """purl matches return 5-field hits (source, status, fixed, kb, scheme); they have nothing to be marked with."""
+    purl = "pkg:maven/io.netty/netty-codec-http@4.0.36.Final"
+    findings = {"CVE-A": [("ghsa", "affected", "4.1.118.Final", None, "generic")],
+                "CVE-B": [("ghsa", "affected", "4.1.100.Final", None, "generic")]}
+    rem = remediation(findings, component=purl)
+    assert (rem["fixed"], rem["closes"], rem["unfixed"]) == ("4.1.118.Final", 2, 0)
