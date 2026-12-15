@@ -403,24 +403,45 @@ _NO_CACHE_FIELDS = ("release", "servicing_track", "repository_version")
 _STORED_STATUS = ("vulnerable", "compliant", "unknown")
 
 
+def _real(value, prefix: str) -> str:
+    """A purl / cpe as given, "" for what only stands in its place: the backend sends the text "BsonNull" for a
+    missing cpe, and that must not make a second question out of a component."""
+    value = value if isinstance(value, str) else ""
+    return value if value.startswith(prefix) else ""
+
+
+def _identifier_version(ident: str) -> str:
+    """The version the matcher compares when the request gives none: the one in the purl (with the rpm
+    epoch, as match() adds it) or in the cpe."""
+    try:
+        if ident.startswith("cpe:"):
+            return parse_cpe(ident)[1] or ""
+        _, _, version, quals, _ = parse_purl(ident)
+    except Exception:
+        return ""
+    if version and quals.get("epoch") and ident.startswith("pkg:rpm/") and ":" not in version:
+        version = f"{quals['epoch']}:{version}"
+    return version or ""
+
+
 def _asked(component: dict) -> tuple:
-    """(identifier, version, context): everything of a component that can change its answer."""
-    purl, cpe = component.get("purl") or "", component.get("cpe") or ""
+    """(identifier, version): what a stored answer is for. The purl (never a generic one), else the cpe, and the
+    version the matcher compares: the `version` field if it says something the identifier does not, else none.
+    A placeholder ("BsonNull") is no purl / cpe. A generic purl never matches, so it is no identifier."""
+    purl, cpe = _real(component.get("purl"), "pkg:"), _real(component.get("cpe"), "cpe:")
     ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
     ver = component.get("version") or ""
-    if not ident:
-        return "", ver, []
-    context = [f"{f}={component[f]}" for f in ("purl", "cpe") if component.get(f) and component[f] != ident]
-    context += [f"map={m.identity}" for m in mapped_identities(component, ident, ver)]
-    return ident, ver, context
+    if ver and ver == _identifier_version(ident):
+        ver = ""
+    return ident, ver
 
 
 def question_key(component: dict) -> str:
-    """Two components with the same key get the same answer (name and path count only through the map)."""
-    ident, ver, context = _asked(component)
-    if not ident:       # the component map still reads name and path: only exact copies are the same question
+    """Two components with the same key get the same answer."""
+    ident, ver = _asked(component)
+    if not ident:       # nothing to key on: only exact copies are the same question
         return json.dumps(component, sort_keys=True, default=str)
-    return json.dumps([ident, ver, context, *[component.get(f) for f in _NO_CACHE_FIELDS]], default=str)
+    return json.dumps([ident, ver, *[component.get(f) for f in _NO_CACHE_FIELDS]], default=str)
 
 
 def _bulk_match_cached(components: list, host=None, positions=None, compute=None, asked=True) -> list:
@@ -433,15 +454,16 @@ def _bulk_match_cached(components: list, host=None, positions=None, compute=None
     keys = [None] * n
     for i, c in enumerate(components):
         if isinstance(c, dict) and not any(c.get(f) for f in _NO_CACHE_FIELDS):
-            ident, ver, context = _asked(c)
+            ident, ver = _asked(c)
             if ident:
-                keys[i] = match_cache.make_key(ident, ver, *context)
+                keys[i] = match_cache.make_key(ident, ver)
     idx = [i for i in range(n) if keys[i]]
     version_before = match_cache.data_version_or_none() if idx else None
     cached = {}
     for i, row in zip(idx, match_cache.mget([keys[i] for i in idx], asked)):
         if row is not None:
-            cached[i] = row
+            # one stored answer serves every shape of the question; `version` echoes the caller's own field
+            cached[i] = {**row, "version": components[i].get("version") or ""} if "version" in row else row
     miss = [i for i in range(n) if i not in cached]
     by_miss, pos_m = {}, []
     if miss:
