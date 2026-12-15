@@ -21,12 +21,12 @@ def _compute(components, host=None, positions=None):
     return [{"status": "vulnerable" if c.get("cpe") else "compliant", **c.get("result", {})} for c in components]
 
 
-def test_another_cpe_is_another_answer(monkeypatch):
+def test_a_cpe_next_to_a_purl_is_the_same_answer(monkeypatch):
     _store(monkeypatch)
     plain = {"purl": "pkg:maven/a/b@1.0"}
     with_cpe = {**plain, "cpe": "cpe:2.3:a:x:y:1.0:*:*:*:*:*:*:*"}
     assert A._bulk_match_cached([plain], compute=_compute)[0]["status"] == "compliant"
-    assert A._bulk_match_cached([with_cpe], compute=_compute)[0]["status"] == "vulnerable"
+    assert A._bulk_match_cached([with_cpe], compute=_compute)[0]["status"] == "compliant"   # asked by the purl
 
 
 def test_an_answer_with_an_error_is_not_stored(monkeypatch):

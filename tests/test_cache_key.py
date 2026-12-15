@@ -9,8 +9,8 @@ CPE_NOVER = "cpe:2.3:a:microsoft:sql_server:*:*:*:*:*:*:*:*"
 
 
 def _key(component):
-    ident, ver, context = A._asked(component)
-    return C.make_key(ident, ver, *context)
+    ident, ver = A._asked(component)
+    return C.make_key(ident, ver)
 
 
 def test_purl_version_field_equal_or_empty_is_one_question():
@@ -43,10 +43,8 @@ def test_generic_purl_alone_is_the_identifier():
     assert _key({"purl": "pkg:generic/python@3.12.3"}) != _key({"purl": "pkg:generic/python@3.12.4"})
 
 
-def test_a_real_purl_next_to_a_cpe_stays_context():
-    assert _key({"purl": NPM}) != _key({"purl": NPM, "cpe": "cpe:2.3:a:lodash:lodash:4.17.15:*:*:*:*:*:*:*"})
-    assert _key({"purl": NPM, "cpe": "cpe:2.3:a:lodash:lodash:4.17.15:*:*:*:*:*:*:*"}) != \
-        _key({"purl": NPM, "cpe": "cpe:2.3:a:lodash_project:lodash:4.17.15:*:*:*:*:*:*:*"})
+def test_a_purl_next_to_a_cpe_is_asked_by_the_purl():
+    assert _key({"purl": NPM}) == _key({"purl": NPM, "cpe": "cpe:2.3:a:lodash:lodash:4.17.15:*:*:*:*:*:*:*"})
 
 
 def test_two_shapes_of_one_component_share_one_stored_answer(monkeypatch):

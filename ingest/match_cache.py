@@ -249,11 +249,11 @@ def rekey(log=print) -> dict:
             rows = []
             for key, component, last in cur.fetchall():
                 try:
-                    ident, ver, context = api._asked(json.loads(component))
+                    ident, ver = api._asked(json.loads(component))
                 except Exception:
                     continue
                 if ident:
-                    rows.append((key, make_key(ident, ver, *context), last))
+                    rows.append((key, make_key(ident, ver), last))
             stale = [r for r in rows if r[0] != r[1]]
             if not stale:
                 return {"rows": len(rows), "deleted": 0, "kept": 0}

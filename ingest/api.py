@@ -425,30 +425,23 @@ def _identifier_version(ident: str) -> str:
 
 
 def _asked(component: dict) -> tuple:
-    """(identifier, version, context): everything of a component that can change its answer.
-
-    One component, one stored answer: a purl or cpe that is only a placeholder ("BsonNull") is none, the `version`
-    field only counts when it says something the identifier does not (the matcher takes it over the version in the purl / cpe, so an equal one changes nothing), and a
-    generic purl is no context either (it never matches; the component map reads it, and that shows as `map=`)."""
+    """(identifier, version): what a stored answer is for. The purl (never a generic one), else the cpe, and the
+    version the matcher compares: the `version` field if it says something the identifier does not, else none.
+    A placeholder ("BsonNull") is no purl / cpe. A generic purl never matches, so it is no identifier."""
     purl, cpe = _real(component.get("purl"), "pkg:"), _real(component.get("cpe"), "cpe:")
-    generic = purl.startswith("pkg:generic/")
-    ident = purl if (purl and not generic) else (cpe or purl)
-    field = ver = component.get("version") or ""
-    if not ident:
-        return "", ver, []
+    ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
+    ver = component.get("version") or ""
     if ver and ver == _identifier_version(ident):
         ver = ""
-    context = [f"{f}={v}" for f, v in (("purl", purl), ("cpe", cpe)) if v and v != ident and not (f == "purl" and generic)]
-    context += [f"map={m.identity}" for m in mapped_identities(component, ident, field)]   # as _bulk_match asks it
-    return ident, ver, context
+    return ident, ver
 
 
 def question_key(component: dict) -> str:
-    """Two components with the same key get the same answer (name and path count only through the map)."""
-    ident, ver, context = _asked(component)
-    if not ident:       # the component map still reads name and path: only exact copies are the same question
+    """Two components with the same key get the same answer."""
+    ident, ver = _asked(component)
+    if not ident:       # nothing to key on: only exact copies are the same question
         return json.dumps(component, sort_keys=True, default=str)
-    return json.dumps([ident, ver, context, *[component.get(f) for f in _NO_CACHE_FIELDS]], default=str)
+    return json.dumps([ident, ver, *[component.get(f) for f in _NO_CACHE_FIELDS]], default=str)
 
 
 def _bulk_match_cached(components: list, host=None, positions=None, compute=None, asked=True) -> list:
@@ -461,9 +454,9 @@ def _bulk_match_cached(components: list, host=None, positions=None, compute=None
     keys = [None] * n
     for i, c in enumerate(components):
         if isinstance(c, dict) and not any(c.get(f) for f in _NO_CACHE_FIELDS):
-            ident, ver, context = _asked(c)
+            ident, ver = _asked(c)
             if ident:
-                keys[i] = match_cache.make_key(ident, ver, *context)
+                keys[i] = match_cache.make_key(ident, ver)
     idx = [i for i in range(n) if keys[i]]
     version_before = match_cache.data_version_or_none() if idx else None
     cached = {}
