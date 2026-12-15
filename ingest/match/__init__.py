@@ -1168,6 +1168,8 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
                 patched.setdefault(cid, (None, None))        # neither patched nor open: unknown
             else:
                 patched[cid] = met[-1]
+    if not fam and not java:
+        _mark_unreleased_fixes(findings, by_cve)
     return findings
 
 
@@ -1443,6 +1445,41 @@ def _host_el(component):
     return (int(m.group(1)), int(m.group(2))) if m and m.group(2) else None
 
 
+_PRERELEASE_FIX = re.compile(r"^(\d+)\.(\d+)\.\d+[-.]?(?:a|b|rc|alpha|beta|dev|pre)\d*$", re.I)
+_PATCH_FIX = re.compile(r"^(\d+)\.(\d+)\.([1-9]\d*)$")
+
+
+def _mark_unreleased_fixes(findings, by_cve):
+    """Flag hits whose fix is a pre-release or lies in a release line that has no release yet.
+
+    A CVE record may name the fix of the development branch (python 3.16.0 while 3.16 only has alphas) for
+    every version below it. No installed version can take that fix, and recommending it makes the whole
+    component "upgrade to an unreleased version". A line counts as unreleased when its own fixes include a
+    pre-release (3.16.0a2) and none is a patch release (3.16.1). Without that evidence nothing is flagged, so
+    a product numbered differently behaves as before. The CVE keeps its fix; only the hit carries
+    ``unreleased_fix`` and ``remediation`` skips it."""
+    pre, released = set(), set()                  # a pre-release fix (3.15.0a6) is never a target either
+    for rows in by_cve.values():
+        for r in rows:
+            if r[5] in _SKIP or not r[2]:
+                continue
+            m = _PRERELEASE_FIX.match(r[2])
+            if m:
+                pre.add((m.group(1), m.group(2)))
+            m = _PATCH_FIX.match(r[2])
+            if m:
+                released.add((m.group(1), m.group(2)))
+    unreleased = pre - released
+    for cve, hits in findings.items():
+        marked = []
+        for h in hits:
+            m = re.match(r"^(\d+)\.(\d+)\.\d+", h[2] or "")
+            if _PRERELEASE_FIX.match(h[2] or "") or (m and (m.group(1), m.group(2)) in unreleased):
+                h = (*h[:5], {**(h[5] or {}), "unreleased_fix": True})
+            marked.append(h)
+        findings[cve] = marked
+
+
 def _not_newer_stream(hits, host_el):
     """Drop fixes that live in a RHEL minor stream NEWER than the host's own minor (a RHEL 9.8 host
     is not asked to take an el9_9 build); a CVE that is only fixed in a newer stream keeps it."""
@@ -1485,7 +1522,8 @@ def _legacy_remediation(findings: dict, by_kb: bool = False, host_el=None):
                 if candidate not in ambiguous:
                     ambiguous.append(candidate)
             continue
-        cand = _not_newer_stream([h for h in applicable if h[2]], host_el)   # applicable hits with a fix
+        # a fix that exists only in a release line without a release cannot be taken: no fix here
+        cand = _not_newer_stream([h for h in applicable if h[2] and not (h[5] or {}).get("unreleased_fix")], host_el)
         if not cand:
             unfixed += 1
             continue
