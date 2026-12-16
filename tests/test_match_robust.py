@@ -5,7 +5,7 @@ import pytest
 import ingest.api as A
 import ingest.match_pool as P
 import ingest.run as R
-from ingest import component_map
+from ingest import matcher_mapper
 
 
 def test_components_without_identifier_are_never_merged(monkeypatch):
@@ -84,4 +84,4 @@ def test_a_failed_affected_run_is_recorded(monkeypatch):
 
 
 def test_an_encoded_version_is_decoded_for_the_map():
-    assert component_map._purl_version("pkg:rpm/el/ansible@1%3A2.9.27-1.el7") == "1:2.9.27-1.el7"
+    assert matcher_mapper._purl_version("pkg:rpm/el/ansible@1%3A2.9.27-1.el7") == "1:2.9.27-1.el7"

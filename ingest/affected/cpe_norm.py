@@ -13,6 +13,8 @@ update field (so windows_server_2012 vs …_2012 r2 stay distinct) and is 13-fie
 """
 import re
 
+from ingest import affected_mapper
+
 _VP = None       # {(vendor, product)}
 _VPU = None      # {(vendor, product, update)}
 _VAGUE = {"*", "-", ""}
@@ -47,20 +49,10 @@ def _key(part, vendor, product, update) -> str:
 def _resolve(part, vendor, product, update):
     """Pick the NVD-valid (product, update) among candidates → key, or None."""
     upd = update if update not in _VAGUE else None
-    if vendor == "microsoft" and re.fullmatch(r"\.net_\d+\.\d+_installed_on_[a-z_]+", product):
-        # MSRC 2026-Oct per-OS products (".NET 8.0 installed on Linux") are plain .NET; the
-        # platform stays in the MSRC product name the matcher reads.
-        product = ".net"
+    product = affected_mapper.rename_product(vendor, product)
     cands = [(product, upd)]
-    if vendor == "microsoft" and product in {".net", "dotnet_framework"}:
-        # MSRC uses `.net` for framework bundles while Glance and NVD use
-        # `.net_framework`. Keep one scanner-facing identity for both spellings.
-        cands.insert(0, (".net_framework", upd))
-    if vendor == "microsoft" and product in {".windows_sdk", "windows_sdk"}:
-        # MSRC writes the SDK as ".windows_sdk" (and "Windows SDK" by name); NVD and scanners
-        # use the long product name. Without this alias MSRC's SDK fixes are dropped as
-        # "not in the NVD dictionary" (CVE-2025-47962, CVE-2026-21219).
-        cands.insert(0, ("windows_software_development_kit", upd))
+    for alias in affected_mapper.preferred_products(vendor, product):
+        cands.insert(0, (alias, upd))
     m = _SPLIT.match(product)
     if m:
         cands.append((m.group(1), m.group(2)))        # _r2 in product → update field
@@ -73,13 +65,7 @@ def _resolve(part, vendor, product, update):
     stripped = re.sub(r"_\d+(?=_)", "", product)
     if stripped != product:
         cands.append((stripped, upd))
-    # MSRC names the supported SharePoint editions `sharepoint_server_2016` / `_2019`, while
-    # NVD and scanners use the shared `sharepoint_server` product (the edition lives outside the
-    # product field). Keep this SharePoint-only and last-resort: products whose year-suffixed name
-    # exists in NVD (for example sql_server_2019 and office_2019) must retain their exact identity.
-    sharepoint = re.fullmatch(r'(sharepoint_server)_(?:2016|2019)', product)
-    if sharepoint:
-        cands.append((sharepoint.group(1), upd))
+    cands += [(alias, upd) for alias in affected_mapper.fallback_products(product)]
     if _VP is not None:
         for prod, u in cands:
             if u and (vendor, prod, u) in _VPU:
@@ -104,18 +90,10 @@ def canonical(cpe):
 def from_name(value, vendor="microsoft"):
     """Human product name (no-CPE MSRC product) → NVD-validated canonical key, or None."""
     s = _QUAL.sub("", (value or "").lower()).replace(",", " ")
-    # MSRC occasionally supplies a versioned/non-NVD CPE for these driver products.
-    # Do not let their human name collapse into the SQL Server engine family: the drivers
-    # have independent version lines and fixes. `_resolve` still enforces that the chosen
-    # alias exists in the loaded NVD CPE dictionary.
-    driver_words = re.sub(r"[_-]+", " ", s)
-    if str(vendor).lower() == "microsoft":
-        if "odbc" in driver_words and "driver" in driver_words and "sql server" in driver_words:
-            key = _resolve("a", vendor, "odbc_driver_for_sql_server", None)
-            if key:
-                return key
-        if "ole db" in driver_words and "driver" in driver_words and "sql server" in driver_words:
-            key = _resolve("a", vendor, "ole_db_driver_for_sql_server", None)
+    words = re.sub(r"[_-]+", " ", s)
+    for owner, needed, name in affected_mapper.NAMED_PRODUCTS:
+        if str(vendor).lower() == owner and all(w in words for w in needed):
+            key = _resolve("a", vendor, name, None)
             if key:
                 return key
     update = None

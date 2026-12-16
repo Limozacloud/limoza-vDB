@@ -8,15 +8,11 @@ software these have no package name, so we key the affected row on a synthetic
 """
 import re
 
+from ingest import affected_mapper
 from ingest.core.cveid import normalize
 from ingest.core.cvss import score_from_vector, severity_from_score
 
 # OSV/GitHub ecosystem label → purl type; unknown/empty → the synthetic github repo purl.
-_PURL_TYPE = {
-    "pip": "pypi", "npm": "npm", "maven": "maven", "go": "golang", "rubygems": "gem",
-    "cargo": "cargo", "nuget": "nuget", "composer": "composer", "pub": "pub",
-    "erlang": "hex", "swift": "swift",
-}
 
 
 def _clean_ver(v: str) -> str:
@@ -80,7 +76,7 @@ def transform(a: dict, repo: str, cpe: str | None = None):
         name = (pkg.get("name") or "").strip()
         rng = _ranges(v.get("vulnerable_version_range"), v.get("patched_versions"))
         if eco and name:                              # real ecosystem package (rare on repo advisories)
-            purl = f"pkg:{_PURL_TYPE.get(eco.lower(), eco.lower())}/{name}"
+            purl = f"pkg:{affected_mapper.REPO_ECOSYSTEM_PURL_TYPE.get(eco.lower(), eco.lower())}/{name}"
         else:                                         # non-ecosystem app → key on the repo itself
             purl = f"pkg:github/{repo}"
         packages.append({"purl": purl, "cpe": cpe, "ranges": rng})

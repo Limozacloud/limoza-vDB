@@ -7,17 +7,12 @@ without a CVE alias are skipped (nothing to hang them on).
 """
 import json
 
+from ingest import affected_mapper
 from ingest.core.cveid import normalize
 from ingest.core.cvss import score_from_vector, severity_from_score
 
 
 # OSV ecosystem → purl type (raw GHSA files carry {ecosystem,name}, not purl)
-_PURL_TYPE = {
-    "PyPI": "pypi", "npm": "npm", "Maven": "maven", "Go": "golang",
-    "RubyGems": "gem", "crates.io": "cargo", "NuGet": "nuget",
-    "Packagist": "composer", "Pub": "pub", "Hex": "hex", "Hackage": "hackage",
-    "SwiftURL": "swift", "Bitnami": "bitnami", "GitHub Actions": "github",
-}
 
 
 def _canonical_purl(purl: str) -> str:
@@ -40,7 +35,7 @@ def _purl(pkg: dict):
         # PURL represents the npm scope as a namespace and requires the leading
         # at-sign to be percent-encoded (pkg:npm/%40scope/name).
         name = "%40" + name[1:]
-    return f"pkg:{_PURL_TYPE.get(eco, eco.lower())}/{name}"
+    return f"pkg:{affected_mapper.ECOSYSTEM_PURL_TYPE.get(eco, eco.lower())}/{name}"
 
 
 def parse(raw: bytes):

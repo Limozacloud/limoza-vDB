@@ -4,17 +4,13 @@ Only native DBs are kept (id-prefix → source); GHSA/MAL/CVE/GSD/OSV are droppe
 """
 import json
 
+from ingest import affected_mapper
 from ingest.core.cveid import normalize
 
 # native advisory DB prefix → our source name (the issuer)
 _SOURCE = {"PYSEC": "pypa", "GO": "go", "RUSTSEC": "rustsec", "EEF": "eef", "DRUPAL": "drupal"}
 
 # OSV ecosystem → purl type (for package-match disambiguation of loose multi-CVE aliases)
-_PURL_TYPE = {
-    "PyPI": "pypi", "npm": "npm", "Maven": "maven", "Go": "golang",
-    "RubyGems": "gem", "crates.io": "cargo", "NuGet": "nuget",
-    "Packagist": "composer", "Pub": "pub", "Hex": "hex", "Hackage": "hackage",
-}
 
 
 def parse(raw: bytes):
@@ -27,7 +23,7 @@ def _purl(pkg: dict):
     eco, name = pkg.get("ecosystem"), pkg.get("name")
     if not (eco and name):
         return None
-    return f"pkg:{_PURL_TYPE.get(eco, eco.lower())}/{name.lower() if eco == 'PyPI' else name}"
+    return f"pkg:{affected_mapper.ECOSYSTEM_PURL_TYPE.get(eco, eco.lower())}/{name.lower() if eco == 'PyPI' else name}"
 
 
 def _url(prefix, pid, d):

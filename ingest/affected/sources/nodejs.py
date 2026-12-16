@@ -16,6 +16,7 @@ import json
 import re
 from pathlib import Path
 
+from ingest import affected_mapper
 from ingest.affected import cpe_norm, row
 from ingest.affected import status as st
 from ingest.core.cveid import normalize
@@ -45,7 +46,7 @@ def _entries(base: Path):
 
 def extract(conn, dirs):
     cpe_norm.load(conn)
-    cpe = cpe_norm.canonical("cpe:2.3:a:nodejs:node.js:0:*:*:*:*:*:*:*")[0]
+    cpe = cpe_norm.canonical(affected_mapper.NODEJS_CPE)[0]
     if not cpe:                                   # product not in the NVD dict → cannot validate
         return
     pkg = cpe.split(":")[4]

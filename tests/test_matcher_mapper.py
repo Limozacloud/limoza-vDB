@@ -1,7 +1,7 @@
-"""component_map: the one place that maps an inventory identity to the identities its advisories are filed under."""
+"""matcher_mapper: the one place that maps an inventory identity to the identities its advisories are filed under."""
 import re
 
-from ingest import component_map
+from ingest import matcher_mapper
 
 KINDS = {"cpe", "purl_name", "purl_base", "file"}
 MODES = {"fallback", "merge"}
@@ -14,16 +14,16 @@ def _row(kind, key, target, mode="fallback", version="as-is", reason="test"):
 
 def _ask(component, version=""):
     ident = component.get("purl") or component.get("cpe") or ""
-    return component_map.mapped_identities(component, ident, version)
+    return matcher_mapper.mapped_identities(component, ident, version)
 
 
 # --- behaviour carried over from the previous mapped_cpes() tests ---------------------------------
 
 def test_upstream_version_drops_epoch_and_release():
-    assert component_map.upstream_version("2.8.0-2.el7") == "2.8.0"
-    assert component_map.upstream_version("1:2.4.1~rc1-3") == "2.4.1"
-    assert component_map.upstream_version("9.4.7-2a9293b80994") == "9.4.7"
-    assert component_map.upstream_version("") == ""
+    assert matcher_mapper.upstream_version("2.8.0-2.el7") == "2.8.0"
+    assert matcher_mapper.upstream_version("1:2.4.1~rc1-3") == "2.4.1"
+    assert matcher_mapper.upstream_version("9.4.7-2a9293b80994") == "9.4.7"
+    assert matcher_mapper.upstream_version("") == ""
 
 
 def test_mapped_identity_for_an_rpm_purl():
@@ -34,7 +34,7 @@ def test_mapped_identity_for_an_rpm_purl():
 
 
 def test_several_targets_for_one_key_are_all_returned(monkeypatch):
-    monkeypatch.setattr(component_map, "ENTRIES", [
+    monkeypatch.setattr(matcher_mapper, "ENTRIES", [
         _row("purl_name", "rpm/demo", "cpe:2.3:a:a:b:{version}:*:*:*:*:*:*:*", version="upstream"),
         _row("purl_name", "rpm/demo", "cpe:2.3:a:c:d:{version}:*:*:*:*:*:*:*", version="upstream"),
     ])
@@ -89,8 +89,8 @@ def test_a_component_is_not_mapped_to_itself():
 # --- the table itself ------------------------------------------------------------------------------
 
 def test_rows_are_well_formed():
-    assert component_map.ENTRIES, "the table is empty"
-    for e in component_map.ENTRIES:
+    assert matcher_mapper.ENTRIES, "the table is empty"
+    for e in matcher_mapper.ENTRIES:
         assert e["kind"] in KINDS, e
         assert e["mode"] in MODES, e
         assert e["version"] in VERSIONS, e
@@ -101,14 +101,14 @@ def test_rows_are_well_formed():
 
 
 def test_cpe_keys_are_vendor_product():
-    for e in component_map.ENTRIES:
+    for e in matcher_mapper.ENTRIES:
         if e["kind"] == "cpe":
             assert re.fullmatch(r"[^:\s]+:[^:\s]+", e["key"]), e
 
 
 def test_no_cpe_row_chains_into_another_row():
-    keys = {(e["kind"], e["key"]) for e in component_map.ENTRIES}
-    for e in component_map.ENTRIES:
+    keys = {(e["kind"], e["key"]) for e in matcher_mapper.ENTRIES}
+    for e in matcher_mapper.ENTRIES:
         if e["target"].startswith("cpe:2.3:"):
             p = e["target"].split(":")
             assert ("cpe", f"{p[3]}:{p[4]}") not in keys, f"mapping chain or loop: {e}"
