@@ -53,8 +53,7 @@ def _matcher_version() -> str:
     """The matcher as it runs in this process: its code, its name mappings, its switches."""
     if not _code["v"]:
         root = Path(__file__).resolve().parent
-        files = sorted((root / "match").rglob("*.py")) + [root / "api.py", root / "component_map.py"]
-        files += sorted((root.parent / "config").glob("component_map*"))
+        files = sorted((root / "match").rglob("*.py")) + [root / "api.py", root / "matcher_mapper.py", root / "affected_mapper.py"]
         h = hashlib.sha1()
         for f in files:
             if f.is_file():

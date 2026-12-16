@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import psycopg2
 
 from ingest import match_cache, match_jobs, match_pool, watch
-from ingest.component_map import mapped_identities
+from ingest.matcher_mapper import mapped_identities
 from ingest.core.cveid import normalize
 from ingest.core.db import get_conn
 from ingest.match import (_sharepoint_product_line, cpe_qualifiers, is_third_party_build,
@@ -218,7 +218,7 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
             ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
             ver = c.get("version") or ""
             rel = c.get("release") or None
-            mapped = mapped_identities(c, ident, ver)          # config/component_map.csv: the one place for name gaps
+            mapped = mapped_identities(c, ident, ver)          # ingest/matcher_mapper.py: the one place for name gaps
             if ident.startswith("pkg:rpm/") or ident.startswith("pkg:deb/"):
                 _, name, _, quals, _ = parse_purl(ident)
                 # an installed-but-not-running kernel build (active=false, rpm or deb) — the
@@ -293,7 +293,7 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
                               host=host, component_metadata=metadata, **want)
                     matched_ident = ident
                     identity_source = "primary"
-                    # config/component_map.csv: ask the extra identities of this component. `fallback` rows only
+                    # ingest/matcher_mapper.py: ask the extra identities of this component. `fallback` rows only
                     # when the own identity found nothing, `merge` rows always (only CVEs that are new are added).
                     also = []
                     had_own = bool(f)                              # the own identity found CVEs itself

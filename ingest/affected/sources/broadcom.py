@@ -17,32 +17,20 @@ import json
 from pathlib import Path
 
 from ingest.advisories.broadcom.matrix import fixed_version, lower_bound, parse_matrices
+from ingest import affected_mapper
 from ingest.affected import cpe_norm, row
 from ingest.affected import status as st
 
 ORIGIN = SOURCE = "broadcom"
 
-# matrix product / component name (lower case) → NVD vendor:product. Extend per product after checking
-# that its fixed versions are plain versions.
-_PRODUCTS = {
-    "vmware tools": ("vmware", "tools"),
-    "vmware workstation": ("vmware", "workstation"),
-    "vmware workstation pro": ("vmware", "workstation"),
-    "vcenter": ("vmware", "vcenter_server"),
-    "vmware vcenter": ("vmware", "vcenter_server"),
-    "esx": ("vmware", "esxi"),
-    "vmware esx": ("vmware", "esxi"),
-}
 # vCenter and ESX also appear with the VMware Cloud Foundation version (vCenter 5.x -> VCF 5.2.5): that is the VCF bundle,
 # not a vCenter/ESXi version. Their own lines are 7, 8 and 9, so a lower bound below 7 is never a vCenter/ESXi row.
 _MIN_MAJOR = {"vcenter_server": 7, "esxi": 7}
-# NVD files ESXi as an operating system (cpe:2.3:o:vmware:esxi), everything else here as an application
-_PART = {"esxi": "o"}
 
 
 def _product(r):
     for name in (r["component"], r["product"]):
-        hit = _PRODUCTS.get(name.lower())
+        hit = affected_mapper.BROADCOM_PRODUCTS.get(name.lower())
         if hit:
             return hit
     return None
@@ -79,7 +67,7 @@ def extract(conn, dirs):
                 continue
             if int(intro.split(".")[0]) < _MIN_MAJOR.get(prod[1], 0):
                 continue
-            cpe = cpe_norm.canonical(f"cpe:2.3:{_PART.get(prod[1], 'a')}:{prod[0]}:{prod[1]}:*:*:*:*:*:*:*:*")[0]
+            cpe = cpe_norm.canonical(f"cpe:2.3:{affected_mapper.BROADCOM_PART.get(prod[1], 'a')}:{prod[0]}:{prod[1]}:*:*:*:*:*:*:*:*")[0]
             if not cpe:
                 continue
             for cid in r["cves"]:

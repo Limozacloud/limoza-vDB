@@ -13,6 +13,7 @@ import os
 import re
 from urllib.parse import unquote
 
+from ingest import matcher_mapper
 from univers.versions import (AlpineLinuxVersion, ComposerVersion, DebianVersion,
                                GenericVersion, GolangVersion, MavenVersion, NugetVersion,
                                PypiVersion, RpmVersion, RubygemsVersion, SemverVersion)
@@ -470,27 +471,11 @@ def parse_cpe(cpe):
     ver = p[5] if p[5] not in ("*", "-", "") else None
     upd = p[6] if p[6] not in ("-", "") else "*"      # keep update (e.g. r2); -/"" → *
     prod = p[4]
-    # Modern .NET (Core) is filed under the shared `.net_framework` product in our affected rows —
-    # cpe_norm collapses `.net`/`dotnet_framework` on the storage side. Mirror that here so a scanned
-    # `.net` CPE (glance's modern-runtime identity) lands on those rows instead of missing entirely.
-    if p[3] == "microsoft" and prod in _MS_DOTNET_ALIASES:
-        prod = ".net_framework"
-    # INTERMEDIATE (remove with GH #66): glance bakes R2/SP into the Windows product name
-    # (windows_server_2012_r2) instead of the NVD form our affected rows use (product
-    # windows_server_2012 + update field r2 / sp2). Fold the suffix into the update field so it
-    # resolves. 2008 R2 -> update r2, 2008 SP2 -> update sp2 (data-confirmed).
-    if p[3] == "microsoft" and prod.startswith("windows") and upd == "*":
-        m = re.match(r"(.+?)_(r2|sp\d+)$", prod)
-        if m:
-            prod, upd = m.group(1), m.group(2)
+    prod, upd = matcher_mapper.cpe_product(p[3], prod, upd)
     # key mirrors cpe_norm._key: cpe:2.3:part:vendor:product:*:update:*…  (13 fields)
     key = ":".join(["cpe", "2.3", p[2], p[3], prod, "*", upd] + ["*"] * 6)
     return key, ver
 
-
-# Microsoft .NET product aliases that our extractor (via cpe_norm) folds into `.net_framework`; the
-# match path mirrors the same fold so a scanned `.net` CPE resolves to the stored rows.
-_MS_DOTNET_ALIASES = {".net", "dotnet_framework"}
 
 # INTERMEDIATE (remove with GH #66): pre-2016 Windows kernel major.minor keyed by the OS build
 # number (3rd version octet), to correct glance's hardcoded `10.0` prefix. 2016+/10/11 builds are
@@ -976,7 +961,6 @@ def _sharepoint_product_line(build):
 # "<line> … <named release>" (8u251 → 1.8.0.0–1.8.0.251, 11.0.7 → 11.0.0–11.0.7). Real ranges and
 # fixed rows keep their meaning on the same scale. Oracle's own CNA records (product java_se, value
 # "Oracle Java SE:8u401") are read too: they carry the newest CPUs before NVD has analysed them.
-_ORACLE_JAVA = {"jre", "jdk", "openjdk"}
 _JAVA_LEGACY = re.compile(r"1\.(\d+)\.0")
 # NVD spells the update field update231, update_231, update471_b50 and update402-b05 (build suffix);
 # milestoneN (pre-GA builds) is no update and falls back to GA
@@ -1061,7 +1045,7 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
     if not version:
         raise ValueError("no version (give cpe:…:<version>:… or a second arg)")
     pkg = key.split(":")[4]
-    java = _java_host(cpe, version) if key.split(":")[3] == "oracle" and pkg in _ORACLE_JAVA else None
+    java = _java_host(cpe, version) if key.split(":")[3] == "oracle" and pkg in matcher_mapper.JAVA_PRODUCTS else None
     if java:
         version = java[1]                          # comparable Java scale (8u231 → 1.8.0.231)
     if pkg.startswith("windows_"):
@@ -1107,7 +1091,7 @@ def match_cpe(conn, cpe, version=None, curations=None, servicing_track=None,
         sql = ("SELECT cve_id, source, introduced, fixed, last_affected, version_scheme, status, fix_kb, "
                "split_part(cpe23, ':', 7), source_data FROM affected WHERE coord = 'cpe' "
                "AND ecosystem IS NULL AND package = ANY(%s) AND cpe23 LIKE 'cpe:2.3:a:oracle:%%'")
-        params = ([pkg, "java_se"],)
+        params = ([pkg, matcher_mapper.JAVA_CNA_PRODUCT],)
     elif fam:                                          # exact sibling keys → index scan (not LIKE)
         p = key.split(":")
         fam_keys = [":".join(p[:4] + [prod] + p[5:]) for prod in _ms_family_products(fam, host_major)]
