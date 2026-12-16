@@ -15,6 +15,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ingest.core.files import write_atomic
+
 _LIST = "https://support.broadcom.com/web/ecx/security-advisory/-/securityadvisory/getSecurityAdvisoryList"
 _SEGMENTS = ("VC", "VA")
 _PAGE_SIZE = 100
@@ -77,7 +79,7 @@ def run(dirs: dict):
     def _one(item):
         k, e = item
         try:
-            (base / "advisories" / f"{k}.html").write_bytes(_fetch_page(e))
+            write_atomic(base / "advisories" / f"{k}.html", _fetch_page(e))
             return k, e, None
         except Exception as ex:
             return k, e, f"{e.get('documentId')}: {ex}"
@@ -92,7 +94,7 @@ def run(dirs: dict):
     for k, e, err in results:
         if not err:                                       # a failed download stays unrecorded → retried next run
             index[k] = e
-    idx_file.write_text(json.dumps(index, ensure_ascii=False))
+    write_atomic(idx_file, json.dumps(index, ensure_ascii=False))
     if failed:
         print(f"  WARNING: {len(failed)}/{len(todo)} downloads failed, e.g. {failed[:3]}; retried next run")
     fetched = len(todo) - len(failed)

@@ -6,6 +6,7 @@ ssvc_index.json ({cve: {exploitation, automatable, technical_impact}}).
 import json
 from pathlib import Path
 
+from ingest.core.files import write_atomic
 from ingest.core.gitsync import clone_or_pull, head
 from ingest.core.incremental import Gate
 
@@ -54,7 +55,7 @@ def run(dirs: dict):
         if entry:
             idx[cve_id] = entry
 
-    index.write_text(json.dumps(idx, separators=(",", ":")))
+    write_atomic(index, json.dumps(idx, separators=(",", ":")))
     gate.commit(marker)
     print(f"  done: {len(idx):,} CVEs → {index}")
     return len(idx)

@@ -3,6 +3,8 @@ import bz2
 import urllib.request
 from pathlib import Path
 
+from ingest.core.files import write_atomic
+
 _URL     = "https://linux.oracle.com/security/oval/com.oracle.elsa-all.xml.bz2"
 _HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; limoza-ingest/1.0)"}
 
@@ -13,6 +15,6 @@ def run(dirs: dict):
     print("── sync oracle ──")
     req = urllib.request.Request(_URL, headers=_HEADERS)
     raw = bz2.decompress(urllib.request.urlopen(req, timeout=600).read())
-    (dest / "oval.xml").write_bytes(raw)
+    write_atomic(dest / "oval.xml", raw)
     print(f"  oracle: {len(raw) // 1024 // 1024} MB XML")
     return len(raw)

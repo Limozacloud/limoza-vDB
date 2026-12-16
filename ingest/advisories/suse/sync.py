@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ingest.core.files import write_atomic
+
 _VEX_BASE   = "https://ftp.suse.com/pub/projects/security/csaf-vex"
 _ADV_BASE   = "https://ftp.suse.com/pub/projects/security/csaf"
 _VEX_ARCHIVE = "https://ftp.suse.com/pub/projects/security/csaf-vex.tar.bz2"
@@ -91,7 +93,7 @@ def _fetch_many(base_url: str, dest: Path, names: list) -> tuple:
         try:
             out = dest / fn
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(_get(f"{base_url}/{fn}"))
+            write_atomic(out, _get(f"{base_url}/{fn}"))
             return None
         except Exception as e:
             return (fn, str(e))
@@ -118,7 +120,7 @@ def _sync_vex(base: Path, since) -> tuple:
     if not since:
         print("  vex: downloading csaf-vex.tar.bz2 (~377 MB) …")
         arc = base / "csaf-vex.tar.bz2"
-        arc.write_bytes(_get(_VEX_ARCHIVE))
+        write_atomic(arc, _get(_VEX_ARCHIVE))
         print("    extracting …")
         subprocess.run(["tar", "-xjf", str(arc), "-C", str(dest), "--strip-components=1"], check=True)
         arc.unlink()
@@ -159,7 +161,7 @@ def run(dirs: dict):
     na, adv_failed = _sync_adv(base, state.get("last_adv"))
     if not adv_failed:                        # keep the old date so the failed advisories are asked for again
         state["last_adv"] = today
-    ckpt.write_bytes(json.dumps(state).encode())
+    write_atomic(ckpt, json.dumps(state).encode())
     if vex_failed or adv_failed:
         print(f"  WARNING: {len(vex_failed)} vex and {len(adv_failed)} advisory downloads failed; retried next run")
 

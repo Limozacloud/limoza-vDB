@@ -17,6 +17,7 @@ from pathlib import Path
 
 import httpx
 
+from ingest.core.files import write_atomic
 from ingest.core.incremental import Gate
 from ingest.core.retry import http_get
 
@@ -77,7 +78,7 @@ def run(dirs: dict):
             _index_into(products, idx)
     print(f"  parsed {total:,} products from {len(names)} chunk(s)")
 
-    dict_path.write_bytes(json.dumps(idx, separators=(",", ":")).encode())
+    write_atomic(dict_path, json.dumps(idx, separators=(",", ":")).encode())
     gate.commit(marker)
     print(f"  indexed {len(idx):,} CPEs → {dict_path}")
     return len(idx)

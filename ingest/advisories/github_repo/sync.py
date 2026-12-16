@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from ingest.core.files import write_atomic
 from ingest.advisories.github_repo import load_config
 
 _API = ("https://api.github.com/repos/{repo}/security-advisories"
@@ -53,7 +54,7 @@ def run(dirs: dict):
         except urllib.error.HTTPError as e:
             print(f"  ✗ {repo}: HTTP {e.code} — skipped")
             continue
-        (dest / (repo.replace("/", "__") + ".json")).write_text(json.dumps(advs))
+        write_atomic(dest / (repo.replace("/", "__") + ".json"), json.dumps(advs))
         print(f"  {repo}: {len(advs)} advisories")
         total += len(advs)
     return total

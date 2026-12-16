@@ -19,6 +19,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ingest.core.files import write_atomic
+
 _BASE_VEX = "https://security.access.redhat.com/data/csaf/v2/vex"
 _BASE_ADV = "https://security.access.redhat.com/data/csaf/v2/advisories"
 _HEADERS  = {"User-Agent": "Mozilla/5.0 (compatible; limoza-ingest/1.0)", "Accept": "*/*"}
@@ -45,7 +47,7 @@ def _full(base_url: str, dest: Path, prefix: str) -> str:
     name = _get(f"{base_url}/archive_latest.txt").decode().strip()
     print(f"    downloading {name} …")
     arc = dest / name
-    arc.write_bytes(_get(f"{base_url}/{name}"))
+    write_atomic(arc, _get(f"{base_url}/{name}"))
     print("    extracting …")
     subprocess.run(["tar", "--zstd", "-xf", str(arc), "-C", str(dest)], check=True)
     arc.unlink()
@@ -69,7 +71,7 @@ def _incremental(base_url: str, dest: Path, since: str) -> int:
         fp = dest / p
         fp.parent.mkdir(parents=True, exist_ok=True)
         try:
-            fp.write_bytes(_get(f"{base_url}/{p}"))
+            write_atomic(fp, _get(f"{base_url}/{p}"))
             saved += 1
         except urllib.error.HTTPError as e:
             if e.code != 404:
@@ -102,7 +104,7 @@ def run(dirs: dict):
                state, "last_sync_vex", today)
     na = _feed("advisories", _BASE_ADV, base / "advisories", "csaf_advisories_",
                state, "last_sync_advisories", today)
-    ckpt.write_bytes(json.dumps(state).encode())
+    write_atomic(ckpt, json.dumps(state).encode())
 
     if nv == -1 or na == -1:
         print("  done (full sync)")

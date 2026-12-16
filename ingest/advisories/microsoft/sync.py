@@ -1,11 +1,13 @@
 """Sync Microsoft MSRC CVRF v3.0 — one JSON document per monthly release.
 
-Incremental by presence: existing release files are kept; the two most recent are
+Incremental by presence: existing readable release files are kept; the two most recent are
 always re-fetched (they get revised after Patch Tuesday).
 """
 import json
 import urllib.request
 from pathlib import Path
+
+from ingest.core.files import readable_json, write_atomic
 
 _BASE    = "https://api.msrc.microsoft.com/cvrf/v3.0"
 _HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; limoza-ingest/1.0)", "Accept": "application/json"}
@@ -28,18 +30,22 @@ def run(dirs: dict):
     by_date = sorted((up.get("value") or []), key=lambda v: v.get("CurrentReleaseDate") or "", reverse=True)
     refresh = {v["ID"] for v in by_date[:2]}
 
-    fetched = 0
+    fetched, failed = 0, []
     for rel in releases:
         fp = dest / f"{rel}.json"
-        if fp.exists() and rel not in refresh:
+        if rel not in refresh and readable_json(fp):
             continue
         try:
-            fp.write_bytes(_get(f"{_BASE}/cvrf/{rel}", 180))
+            write_atomic(fp, _get(f"{_BASE}/cvrf/{rel}", 180))
             fetched += 1
         except Exception as e:
             print(f"  {rel}: skip ({e})")
+            if getattr(e, "code", None) != 404:
+                failed.append(rel)
     print(f"  microsoft: {len(releases)} releases · {fetched} fetched")
     _sync_dotnet(dest / "dotnet")
+    if failed:
+        raise RuntimeError(f"{len(failed)} releases could not be downloaded: {failed[:5]}")
     return fetched
 
 
@@ -56,6 +62,6 @@ def _sync_dotnet(dest: Path):
         if not url or not ver.split(".")[0].isdigit() or int(ver.split(".")[0]) < 5:
             continue
         try:
-            (dest / f"{ver}.json").write_bytes(_get(url, 180))
+            write_atomic(dest / f"{ver}.json", _get(url, 180))
         except Exception as e:
             print(f"  dotnet {ver}: skip ({e})")

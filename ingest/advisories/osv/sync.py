@@ -8,6 +8,8 @@ GHSA we already have (own repo); distros we have natively; MAL (malware) is skip
 import urllib.request
 from pathlib import Path
 
+from ingest.core.files import write_atomic
+
 _BASE = "https://osv-vulnerabilities.storage.googleapis.com"
 _ECOSYSTEMS = ["PyPI", "Go", "crates.io", "Hex", "Packagist"]
 
@@ -20,7 +22,7 @@ def run(dirs: dict):
         url = f"{_BASE}/{eco}/all.zip"
         data = urllib.request.urlopen(
             urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=180).read()
-        (dest / f"{eco}.zip").write_bytes(data)
+        write_atomic(dest / f"{eco}.zip", data)
         print(f"  {eco}: ok")
         n += 1
     print(f"  osv: {n} ecosystem exports")

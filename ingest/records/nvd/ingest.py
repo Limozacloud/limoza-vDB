@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 
 from ingest.core.cveid import normalize
-from ingest.core.gitsync import head
+from ingest.core.gitsync import has_commit, head
 from ingest.core.incremental import git_changed_paths
 
 ORIGIN = "nvd"
@@ -94,7 +94,7 @@ def run(conn, dirs: dict) -> int:
     current = head(repo)
     last = state.read_text().strip() if state.exists() else None
 
-    if last and last != current:
+    if last and last != current and has_commit(repo, last):
         changed = git_changed_paths(repo, last)
         files = [repo / p for p in changed
                  if p.endswith(".json") and "CVE-" in p and (repo / p).exists()]
@@ -106,7 +106,7 @@ def run(conn, dirs: dict) -> int:
         return 0
     else:
         files = sorted(repo.rglob("CVE-*.json"))
-        print(f"  nvd: first import — {len(files):,} records")
+        print(f"  nvd: full import — {len(files):,} records")
         _delete_scope(conn, None)
 
     if not files:
