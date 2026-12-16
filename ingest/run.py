@@ -75,6 +75,9 @@ def _expand(targets) -> list:
     return out
 
 
+_FAILED: list[str] = []          # "<source> <phase>" of this process's run, reported at the end of `daily`
+
+
 def main(argv: list[str]) -> int:
     if not argv:
         print(__doc__)
@@ -152,6 +155,7 @@ def main(argv: list[str]) -> int:
             except Exception as e:
                 conn.rollback()  # clear any aborted txn so the log insert succeeds
                 failures += 1
+                _FAILED.append(f"{t} {cmd}")
                 log_run(conn, t, cmd, "failed", message=f"{type(e).__name__}: {e}",
                         started_at=started)
                 print(f"  ✗ {t} {cmd} failed: {type(e).__name__}: {e}")
@@ -165,10 +169,12 @@ def _daily() -> int:
     """Full pipeline (the scheduler's job): schema → sync → ingest → affected → match-warm → hasura-init.
 
     Runs every phase regardless of per-source sync/ingest failures (those are isolated and
-    logged in sync_log); a hard failure in schema / affected / hasura-init propagates. This
+    logged in sync_log), lists them at the end and then exits non-zero so the scheduler reports the run
+    as failed; a hard failure in schema / affected / hasura-init propagates. This
     is one command on purpose — the scheduler invokes `vdb daily`, not a shell pipeline.
     """
     from ingest.core.db import apply_schema
+    _FAILED.clear()
     print("== daily: schema ==", flush=True)
     apply_schema()
     print("== daily: sync ==", flush=True)
@@ -180,7 +186,12 @@ def _daily() -> int:
     print("== daily: match-warm ==", flush=True)
     _match_warm()
     print("== daily: hasura-init ==", flush=True)
-    return _hasura_init()
+    rc = _hasura_init()
+    if _FAILED:
+        print(f"== daily: {len(_FAILED)} step(s) failed, their data is from an earlier run: "
+              f"{', '.join(_FAILED)} ==", flush=True)
+        return 1
+    return rc
 
 
 def _match_warm() -> int:

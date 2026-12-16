@@ -3,6 +3,7 @@ import json
 import time
 from pathlib import Path
 
+from ingest.core.files import write_atomic
 from ingest.core.retry import http_get
 
 _URL   = "https://api.first.org/data/v1/epss"
@@ -33,6 +34,6 @@ def run(dirs: dict) -> int:
             break
         time.sleep(1)
 
-    out.write_text(json.dumps(idx, separators=(",", ":")))
+    write_atomic(out, json.dumps(idx, separators=(",", ":")))
     print(f"  done: {len(idx):,} scores → {out}")
     return len(idx)

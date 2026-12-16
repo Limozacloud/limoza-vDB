@@ -5,6 +5,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from ingest.core.files import write_atomic
+
 _BASE    = "https://apollo.build.resf.org/api/v3/advisories"
 _HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; limoza-ingest/1.0)", "Accept": "application/json"}
 _SIZE    = 100
@@ -38,6 +40,6 @@ def run(dirs: dict):
         if not advs or len(out) >= total:
             break
         page += 1
-    (dest / "advisories.json").write_bytes(json.dumps(out).encode())
+    write_atomic(dest / "advisories.json", json.dumps(out).encode())
     print(f"  rocky: {len(out):,} advisories")
     return len(out)

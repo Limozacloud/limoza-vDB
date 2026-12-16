@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 
+from ingest.core.files import write_atomic
 from ingest.core.retry import http_get
 
 _URL = "https://raw.githubusercontent.com/CVEProject/cve-website/dev/src/assets/data/CNAsList.json"
@@ -14,6 +15,6 @@ def run(dirs: dict) -> int:
 
     print("── sync cna ──")
     data = http_get(_URL).json()
-    out.write_text(json.dumps(data, separators=(",", ":")))
+    write_atomic(out, json.dumps(data, separators=(",", ":")))
     print(f"  done: {len(data):,} CNAs → {out}")
     return len(data)
