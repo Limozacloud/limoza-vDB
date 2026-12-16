@@ -37,6 +37,7 @@ services:
       - ubuntu:/data/ubuntu
       - debian:/data/debian
       - oracle:/data/oracle
+      - oracle_cpu:/data/oracle_cpu
       - almalinux:/data/almalinux
       - rocky:/data/rocky
       - microsoft:/data/microsoft
@@ -136,6 +137,7 @@ volumes:
   ubuntu: {}
   debian: {}
   oracle: {}
+  oracle_cpu: {}
   almalinux: {}
   rocky: {}
   microsoft: {}

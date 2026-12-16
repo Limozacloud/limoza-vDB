@@ -31,13 +31,22 @@ VENDOR_CPE = {
 MS_DOTNET_ALIASES = {".net", "dotnet_framework"}
 
 
+# (vendor, product) as a source writes it -> the product ``affected`` stores. For names that are not in
+# the NVD dictionary and would be dropped.
+CPE_PRODUCT_RENAMES = {
+    # Oracle's CNA builds "<family>_-_<component>". XML DB is a mandatory part of every database since
+    # 12.1, so this component (and only this one) is the database itself.
+    ("oracle", "database_-_xml_database"): "database_server",
+}
+
+
 def rename_product(vendor: str, product: str) -> str:
     """Spellings that are replaced before anything else is tried."""
     if vendor == "microsoft" and re.fullmatch(r"\.net_\d+\.\d+_installed_on_[a-z_]+", product):
         # MSRC 2026-Oct per-OS products (".NET 8.0 installed on Linux") are plain .NET; the
         # platform stays in the MSRC product name the matcher reads.
         return ".net"
-    return product
+    return CPE_PRODUCT_RENAMES.get((vendor, product), product)
 
 
 def preferred_products(vendor: str, product: str) -> list:
@@ -88,6 +97,13 @@ BROADCOM_PRODUCTS = {
 }
 # NVD files ESXi as an operating system (cpe:2.3:o:vmware:esxi), everything else here as an application
 BROADCOM_PART = {"esxi": "o"}
+
+# --- Oracle patch update advisories (CSAF) --------------------------------------------------------------
+ORACLE_DATABASE_CPE = "cpe:2.3:a:oracle:database_server:*:*:*:*:*:*:*:*"
+# The components of "Oracle Database Server" that every installation has ("" = none named). Optional ones
+# (Java VM, Spatial, Text, ...), clusterware and bundled tools stay out until a scanner reports them.
+ORACLE_DATABASE_COMPONENTS = {"", "RDBMS", "Core RDBMS", "Database", "Database Core", "Oracle Database",
+                              "Oracle Database Core", "XML Database"}
 
 # --- Node.js security-wg has no CPE of its own --------------------------------------------------------
 NODEJS_CPE = "cpe:2.3:a:nodejs:node.js:0:*:*:*:*:*:*:*"

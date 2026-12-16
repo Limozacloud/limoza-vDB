@@ -102,6 +102,8 @@ _TABLE: list[tuple[str, str, str, str, str, str]] = [
     # f5:nginx_open_source (nginx.org/en/security_advisories.html: vulnerable 1.25.0-1.31.8 for CVE-2026-121810).
     ("cpe", "f5:nginx", _NGINX, "merge", "as-is", _N),
     ("cpe", "nginx:nginx", _NGINX, "merge", "as-is", _N),
+    # Oracle Database: glance writes oracle:database, NVD and Oracle file the CVEs under oracle:database_server.
+    ("cpe", "oracle:database", "cpe:2.3:a:oracle:database_server:{version}:*:*:*:*:*:*:*", "merge", "as-is", "oracle_database_server"),
     # Trend Micro Deep Security: glance reads the display name "Deep Security Agent", NVD files it as deep_security_agent.
     ("cpe", "trendmicro:deep_security", "cpe:2.3:a:trendmicro:deep_security_agent:{version}:*:*:*:*:*:*:*", "merge", "as-is", "deep_security_agent"),
 ]

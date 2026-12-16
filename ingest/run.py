@@ -40,6 +40,7 @@ SOURCES = {
     "ubuntu":     ("ingest.advisories.ubuntu",   "advisory", "ubuntu"),
     "debian":     ("ingest.advisories.debian",   "cve_vendor", "debian"),
     "oracle":     ("ingest.advisories.oracle",   "advisory", "oracle"),
+    "oracle_cpu": ("ingest.advisories.oracle_cpu","advisory", "oracle_cpu"),
     "almalinux":  ("ingest.advisories.almalinux","advisory", "almalinux"),
     "rocky":      ("ingest.advisories.rocky",    "advisory", "rocky"),
     "microsoft":  ("ingest.advisories.microsoft","advisory", "microsoft"),
@@ -58,7 +59,7 @@ GROUPS = {
     "reference":  ["cna", "cpe", "cwe", "source_urls"],
     "scoring":    ["epss", "kev", "ssvc"],
     "records":    ["cvelistv5", "nvd"],
-    "advisories": ["redhat", "suse", "ubuntu", "debian", "oracle", "almalinux", "rocky", "microsoft", "broadcom", "ghsa", "osv", "nodejs"],
+    "advisories": ["redhat", "suse", "ubuntu", "debian", "oracle", "oracle_cpu", "almalinux", "rocky", "microsoft", "broadcom", "ghsa", "osv", "nodejs"],
     "exploits":   ["exploitdb", "metasploit", "nuclei", "poc_github"],
 }
 

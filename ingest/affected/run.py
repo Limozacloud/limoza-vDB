@@ -14,7 +14,7 @@ the origin's previous rows stay intact instead of being lost to an already-commi
 """
 from ingest.affected import COLS, flush
 from ingest.affected.sources import (almalinux, broadcom, cvelistv5, debian, ghsa, github_repo, lve,
-                                     microsoft, nodejs, nvd, oracle, osv, redhat, rocky, suse,
+                                     microsoft, nodejs, nvd, oracle, oracle_cpu, osv, redhat, rocky, suse,
                                      ubuntu)
 
 # order matters only for the clones (almalinux/rocky/oracle inherit redhat's rows),
@@ -23,7 +23,7 @@ from ingest.affected.sources import (almalinux, broadcom, cvelistv5, debian, ghs
 # user-defined lve table → affected (truncate-safe re-seed).
 # `cvelistv5` runs after the generic sources: its fill-in rows are only for CVEs they do not cover.
 EXTRACTORS = (redhat, suse, ubuntu, debian, almalinux, rocky, oracle,
-              microsoft, broadcom, nvd, osv, ghsa, github_repo, nodejs, cvelistv5, lve)
+              microsoft, broadcom, nvd, osv, ghsa, github_repo, nodejs, oracle_cpu, cvelistv5, lve)
 BATCH = 5_000
 _COLS = ",".join(COLS)
 
