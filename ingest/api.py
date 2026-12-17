@@ -216,7 +216,7 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
             # a generic purl (pkg:generic/…) carries no ecosystem and never matches; prefer
             # the CPE then. A real ecosystem purl (rpm/deb/pypi/…) wins over the CPE.
             ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
-            ver = c.get("version") or ""
+            ver = _identifier_version(ident)     # the `version` field is ignored: the purl / cpe is the truth
             rel = c.get("release") or None
             mapped = mapped_identities(c, ident, ver)          # ingest/matcher_mapper.py: the one place for name gaps
             if ident.startswith("pkg:rpm/") or ident.startswith("pkg:deb/"):
@@ -369,7 +369,7 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
                         # upgrade even when independently matching it makes the CVE disappear.
                         entry = {**entry, "cves": [{**cv, "repo_fixable": False}
                                                    for cv in entry["cves"]]}
-                        results.append({"component": report_ident, "version": ver, **map_extra, **public_entry(entry), **extra})
+                        results.append({"component": report_ident, "version": c.get("version") or "", **map_extra, **public_entry(entry), **extra})
                         continue
                     rk = (matched_ident, repo_ver, rel, preferred_track, context_key)
                     if rk not in repo_cache:
@@ -389,7 +389,7 @@ def _bulk_match(components: list, host=None, positions=None, cve=None, gone=None
                         entry = {**entry, "cves": [{**cv, "repo_fixable": cv["id"] in fixedset}
                                                    for cv in entry["cves"]]}
                         extra["repo_fixed_cves"] = sorted(fixedset)
-            results.append({"component": report_ident, "version": ver, **map_extra, **public_entry(entry), **extra})
+            results.append({"component": report_ident, "version": c.get("version") or "", **map_extra, **public_entry(entry), **extra})
         if positions is not None:
             positions.extend([cur_pos] * (len(results) - len(positions)))
         return results
@@ -411,8 +411,8 @@ def _real(value, prefix: str) -> str:
 
 
 def _identifier_version(ident: str) -> str:
-    """The version the matcher compares when the request gives none: the one in the purl (with the rpm
-    epoch, as match() adds it) or in the cpe."""
+    """The version the matcher compares: the one in the purl (with the rpm epoch, as match() adds it) or in
+    the cpe. The request's `version` field is not looked at."""
     try:
         if ident.startswith("cpe:"):
             return parse_cpe(ident)[1] or ""
@@ -424,24 +424,19 @@ def _identifier_version(ident: str) -> str:
     return version or ""
 
 
-def _asked(component: dict) -> tuple:
-    """(identifier, version): what a stored answer is for. The purl (never a generic one), else the cpe, and the
-    version the matcher compares: the `version` field if it says something the identifier does not, else none.
-    A placeholder ("BsonNull") is no purl / cpe. A generic purl never matches, so it is no identifier."""
+def _asked(component: dict) -> str:
+    """The identifier a stored answer is for. The purl (never a generic one), else the cpe; it carries the
+    version. A placeholder ("BsonNull") is no purl / cpe. A generic purl never matches, so it is no identifier."""
     purl, cpe = _real(component.get("purl"), "pkg:"), _real(component.get("cpe"), "cpe:")
-    ident = purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
-    ver = component.get("version") or ""
-    if ver and ver == _identifier_version(ident):
-        ver = ""
-    return ident, ver
+    return purl if (purl and not purl.startswith("pkg:generic/")) else (cpe or purl)
 
 
 def question_key(component: dict) -> str:
     """Two components with the same key get the same answer."""
-    ident, ver = _asked(component)
+    ident = _asked(component)
     if not ident:       # nothing to key on: only exact copies are the same question
         return json.dumps(component, sort_keys=True, default=str)
-    return json.dumps([ident, ver, *[component.get(f) for f in _NO_CACHE_FIELDS]], default=str)
+    return json.dumps([ident, *[component.get(f) for f in _NO_CACHE_FIELDS]], default=str)
 
 
 def _bulk_match_cached(components: list, host=None, positions=None, compute=None, asked=True) -> list:
@@ -454,9 +449,9 @@ def _bulk_match_cached(components: list, host=None, positions=None, compute=None
     keys = [None] * n
     for i, c in enumerate(components):
         if isinstance(c, dict) and not any(c.get(f) for f in _NO_CACHE_FIELDS):
-            ident, ver = _asked(c)
+            ident = _asked(c)
             if ident:
-                keys[i] = match_cache.make_key(ident, ver)
+                keys[i] = match_cache.make_key(ident, "")
     idx = [i for i in range(n) if keys[i]]
     version_before = match_cache.data_version_or_none() if idx else None
     cached = {}

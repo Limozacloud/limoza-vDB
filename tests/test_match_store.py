@@ -57,17 +57,17 @@ def test_a_single_answer_is_stored_with_its_component(monkeypatch):
     positions = []
     out = A._bulk_match_cached(comps, positions=positions, compute=_compute(rows))
     assert len(out) == 5 and positions == [0, 1, 2, 2, 3]
-    assert kept == {C.make_key("pkg:npm/a", "1"): (comps[0], {"status": "vulnerable"}),
-                    C.make_key("pkg:npm/b", "1"): (comps[1], {"status": "unknown"})}
+    assert kept == {C.make_key("pkg:npm/a", ""): (comps[0], {"status": "vulnerable"}),
+                    C.make_key("pkg:npm/b", ""): (comps[1], {"status": "unknown"})}
 
 
 def test_a_stored_answer_is_not_computed_again(monkeypatch):
-    key = C.make_key("pkg:npm/a", "1")
+    key = C.make_key("pkg:npm/a", "")
     kept, asked = _store(monkeypatch, {key: {"status": "compliant", "from": "store"}})
     comps = [{"purl": "pkg:npm/a", "version": "1"}, {"purl": "pkg:npm/b", "version": "1"}]
     out = A._bulk_match_cached(comps, compute=_compute({"pkg:npm/b": [{"status": "vulnerable"}]}), asked=False)
     assert out == [{"status": "compliant", "from": "store"}, {"status": "vulnerable"}]
-    assert list(kept) == [C.make_key("pkg:npm/b", "1")] and asked == [False]
+    assert list(kept) == [C.make_key("pkg:npm/b", "")] and asked == [False]
 
 
 def test_a_request_with_host_bypasses_the_store(monkeypatch):
