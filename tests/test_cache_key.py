@@ -1,4 +1,5 @@
-"""One component, one stored answer: the shape of the request (version field, generic purl) must not make a second row."""
+"""One component, one stored answer: the shape of the request (version field, generic purl) must not make a second row.
+The version is the one in the purl / cpe; the request's `version` field is ignored."""
 import ingest.api as A
 import ingest.match_cache as C
 
@@ -9,16 +10,15 @@ CPE_NOVER = "cpe:2.3:a:microsoft:sql_server:*:*:*:*:*:*:*:*"
 
 
 def _key(component):
-    ident, ver = A._asked(component)
-    return C.make_key(ident, ver)
+    return C.make_key(A._asked(component), "")
 
 
 def test_purl_version_field_equal_or_empty_is_one_question():
     assert _key({"purl": NPM}) == _key({"purl": NPM, "version": "4.17.15"})
 
 
-def test_purl_version_field_that_differs_is_another_question():
-    assert _key({"purl": NPM}) != _key({"purl": NPM, "version": "4.17.21"})
+def test_purl_version_field_that_differs_is_ignored():
+    assert _key({"purl": NPM}) == _key({"purl": NPM, "version": "4.17.21"})
 
 
 def test_rpm_epoch_in_the_field_is_the_same_question_as_the_qualifier():
@@ -29,10 +29,23 @@ def test_cpe_version_field_equal_or_empty_is_one_question():
     assert _key({"cpe": CPE}) == _key({"cpe": CPE, "version": "3.12.3"})
 
 
-def test_cpe_without_version_keeps_the_field():
-    """SQL Server and others carry the build only in the field: it stays part of the question."""
-    assert _key({"cpe": CPE_NOVER}) != _key({"cpe": CPE_NOVER, "version": "16.0.1000.6"})
-    assert _key({"cpe": CPE_NOVER, "version": "15.0.2000.5"}) != _key({"cpe": CPE_NOVER, "version": "16.0.1000.6"})
+def test_cpe_without_version_ignores_the_field_too():
+    assert _key({"cpe": CPE_NOVER}) == _key({"cpe": CPE_NOVER, "version": "16.0.1000.6"})
+
+
+def test_the_matcher_compares_the_identifier_version_and_echoes_the_field(monkeypatch):
+    from tests.test_match_robust import _api
+
+    seen = []
+
+    def match(conn, ident, ver, *a, **k):
+        seen.append(ver)
+        return {}
+
+    _api(monkeypatch, match)
+    rows = A._bulk_match([{"purl": NPM, "version": "9.9.9"}, {"purl": NPM}])
+    assert "4.17.15" in seen and "9.9.9" not in seen      # the field never reaches the matcher
+    assert [r["version"] for r in rows] == ["9.9.9", ""]
 
 
 def test_generic_purl_next_to_a_cpe_is_no_context():

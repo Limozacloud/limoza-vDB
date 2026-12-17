@@ -41,9 +41,9 @@ thousands of components is a single request. Matches include custom
     "architecture": "x64"
   },
   "components": [
-  { "cpe": "cpe:2.3:o:microsoft:windows_server_2012:6.3.9600.20000:r2:*:*:*:*:*:*", "version": "6.3.9600.20000" },
-  { "purl": "pkg:rpm/redhat/openssl", "version": "1.0.1e-30.el6_6.1", "release": "el6" },
-  { "purl": "pkg:pypi/django", "version": "2.0" }
+  { "cpe": "cpe:2.3:o:microsoft:windows_server_2012:6.3.9600.20000:r2:*:*:*:*:*:*" },
+  { "purl": "pkg:rpm/redhat/openssl@1.0.1e-30.el6_6.1", "release": "el6" },
+  { "purl": "pkg:pypi/django@2.0" }
 ] }
 ```
 →
@@ -55,7 +55,8 @@ thousands of components is a single request. Matches include custom
       "cves": [ { "id": "CVE-…", "fixed": "…", "fix_kb": "KB5043050", "status": "fixed", "sources": ["microsoft"] } ] }
   ] }
 ```
-Each component carries a `purl` and/or `cpe`, a `version`, and (for OS packages) a `release`.
+Each component carries a `purl` and/or `cpe` with the version in it, and (for OS packages) a `release`.
+A separate `version` field is not used for matching; the result echoes it back unchanged.
 Windows scans may supply one top-level `host` object and component `metadata` from Glance 0.9.1.
 The matcher treats a real ecosystem purl as authoritative and does not retry it through an
 arbitrary supplied CPE when it has no affected-version result: an empty result can mean the
@@ -122,7 +123,6 @@ The remediation then exposes the selected track at the top level and both altern
 ```json
 {
   "cpe": "cpe:2.3:a:microsoft:sql_server:15.0.2000.5:*:*:*:*:*:*:*",
-  "version": "2019.150.2000.5",
   "servicing_track": "gdr"
 }
 ```
@@ -167,7 +167,6 @@ The remediation then exposes the selected track at the top level and both altern
 ```json
 {
   "cpe": "cpe:2.3:a:microsoft:sql_server:15.0.2000.5:*:*:*:*:*:*:*",
-  "version": "2019.150.2000.5",
   "servicing_track": "gdr"
 }
 ```
