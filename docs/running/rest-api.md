@@ -214,6 +214,12 @@ offered a higher-minor build it cannot install, so enable it only when the fleet
 The switch is RHEL-family only — SUSE service-pack codestreams and Debian/Ubuntu releases (which do
 not float to a newer line) are never affected. Default off preserves the strict per-minor scoping.
 
+A single request can override the default for all its components with a boolean in the top-level
+`host` object: `{ "host": { "rhel_assume_latest_minor": false }, "components": [ … ] }` keeps the
+hosts of that request on their own minor line even when the service runs with the switch on, and
+`true` does the opposite. Any other value is ignored and the service default applies. Requests that
+carry a `host` object are computed and not served from or written to the shared result cache.
+
 ### `POST /lve` — role `lve_writer`
 Create a custom vulnerability entry ([LVE](../affected-versions.md#lve-custom-entries)).
 A read-only token gets `403`.

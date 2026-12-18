@@ -52,6 +52,13 @@ _RHEL_ASSUME_LATEST_MINOR = os.environ.get("MATCH_RHEL_ASSUME_LATEST_MINOR", "")
     "1", "true", "yes", "on",
 )
 
+def _assume_latest_minor(host) -> bool:
+    """MATCH_RHEL_ASSUME_LATEST_MINOR is the default; a request can override it for its own components with
+    `"host": {"rhel_assume_latest_minor": true|false}`. Anything but a real boolean is ignored."""
+    flag = host.get("rhel_assume_latest_minor") if isinstance(host, dict) else None
+    return flag if isinstance(flag, bool) else _RHEL_ASSUME_LATEST_MINOR
+
+
 # Ubuntu's "-signed" kernel packages (secure-boot signature wrapper around a flavor's real
 # build, e.g. linux-image-*-gcp → upstream=linux-signed-gcp-6.17) are never tracked as their
 # own entity in Ubuntu's security data — only the base flavor build is (linux-gcp, linux-hwe,
@@ -1259,7 +1266,7 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     if suse:                                         # SUSE → its own rows, see _fetch
         tail, extra = "", ()
     elif isinstance(rel, list):                     # rpm → match the major + minor streams
-        if _RHEL_ASSUME_LATEST_MINOR:               # central switch: whole major, every minor line
+        if _assume_latest_minor(host):              # whole major, every minor line (central switch or request flag)
             # rel[0] is the base `elN` stream (always first from _el_streams); split_part keeps every
             # row whose release base is that major (elN and all elN_M) so the latest minor's fix wins.
             tail, extra = "AND split_part(release, '_', 1) = %s", (rel[0],)

@@ -110,3 +110,48 @@ def test_a_rule_of_a_person_is_not_settled_away(monkeypatch):
 def test_oracle_own_fix_of_another_line_is_settled(monkeypatch):
     own = _ora("el9", "1.0.9-10.0.1.el9_8.1")
     assert "CVE-1" not in _oracle(INHERITED + [own], monkeypatch)
+
+
+class _Spy(_Conn):
+    """Remembers the release scope the matcher put into its query."""
+
+    def __init__(self):
+        super().__init__([])
+        self.sql = []
+
+    def cursor(self):
+        spy = self
+
+        class Cur(_Cur):
+            def execute(self, sql, params=()):
+                spy.sql.append((sql, params))
+
+        return Cur([])
+
+
+def _scope(monkeypatch, default, host):
+    monkeypatch.setattr(m, "_RHEL_ASSUME_LATEST_MINOR", default)
+    spy = _Spy()
+    m.match(spy, "pkg:rpm/redhat/brotli@1.0.9-7.el9_6.3?distro=redhat-9.6", host=host)
+    return next(sql for sql, _ in spy.sql if "FROM affected" in sql)
+
+
+WHOLE_MAJOR, OWN_LINES = "split_part(release", "release = ANY"
+
+
+def test_request_flag_keeps_the_own_line_when_the_service_floats(monkeypatch):
+    assert OWN_LINES in _scope(monkeypatch, True, {"rhel_assume_latest_minor": False})
+
+
+def test_request_flag_floats_when_the_service_is_strict(monkeypatch):
+    assert WHOLE_MAJOR in _scope(monkeypatch, False, {"rhel_assume_latest_minor": True})
+
+
+def test_without_the_flag_the_service_default_decides(monkeypatch):
+    assert WHOLE_MAJOR in _scope(monkeypatch, True, None)
+    assert OWN_LINES in _scope(monkeypatch, False, {})
+
+
+def test_flag_that_is_not_a_boolean_is_ignored(monkeypatch):
+    assert WHOLE_MAJOR in _scope(monkeypatch, True, {"rhel_assume_latest_minor": "false"})
+    assert OWN_LINES in _scope(monkeypatch, False, {"rhel_assume_latest_minor": 1})
