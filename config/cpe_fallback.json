@@ -1,0 +1,24 @@
+{
+  "_comment": "CPEs for CVE records that name a product (vendor + product) but carry no `cpes` field. Key: '<vendor>/<product>' exactly as the CNA writes it, lower case. cpes: list of alternative CPEs, each checked against the NVD dictionary (unknown ones are dropped). mode 'fallback': used only while no generic source (nvd, ghsa, osv, github_repo, nodejs) has rows for the CVE, then silent. mode 'always': also used next to those sources, for CNAs that give exact per-branch ranges which NVD collapses or adds weeks later. Add or change entries here, no code change needed.",
+  "entries": {
+    "nodejs/node": {
+      "mode": "fallback",
+      "cpes": ["cpe:2.3:a:nodejs:node.js:*:*:*:*:*:*:*:*"]
+    },
+    "python software foundation/cpython": {
+      "mode": "always",
+      "_note": "The PSF CNA gives the real backport fix per branch (< 3.13.14, < 3.14.5) where NVD keeps only 'fixed 3.15.0'; the matcher's reach-any-fix-track logic then lets a patched 3.13.14 host clear the NVD row.",
+      "cpes": ["cpe:2.3:a:python:python:*:*:*:*:*:*:*:*"]
+    },
+    "jetbrains/pycharm": {
+      "mode": "always",
+      "_note": "JetBrains' CNA lists the IDEs with exact per-branch ranges; NVD analysis follows weeks later. Only products glance detects are mapped.",
+      "cpes": ["cpe:2.3:a:jetbrains:pycharm:*:*:*:*:*:*:*:*"]
+    },
+    "apache software foundation/apache http server": {
+      "mode": "always",
+      "_note": "The Apache CNA gives the exact range the day the CVE is published; NVD adds its CPE configuration days or weeks later. Until then the binary-walk (L2) Apache would not match at all.",
+      "cpes": ["cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"]
+    }
+  }
+}
