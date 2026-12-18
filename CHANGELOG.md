@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.1.0](https://github.com/Limozacloud/limoza-vDB/compare/v1.0.2...v1.1.0) (2026-12-18)
+
+
+### Features
+
+* **affected:** maintained fallback CPEs for CNA records that name a product without a CPE ([#101](https://github.com/Limozacloud/limoza-vDB/issues/101)) ([80c2452](https://github.com/Limozacloud/limoza-vDB/commit/80c2452ba6de1578b23fd4527a85d9c42bd2d183))
+* **match:** per-request RHEL minor scoping, keep a CVE open when only a higher minor has a fix ([#99](https://github.com/Limozacloud/limoza-vDB/issues/99)) ([ea88b51](https://github.com/Limozacloud/limoza-vDB/commit/ea88b51a2881718b418bdf5ce60a1e617c03339a))
+* **oracle:** ingest Oracle patch update advisories, centralize name mappings ([#95](https://github.com/Limozacloud/limoza-vDB/issues/95)) ([2e7afd5](https://github.com/Limozacloud/limoza-vDB/commit/2e7afd520f5ba1edec1ecf668758f43825d065ab))
+
+
+### Bug Fixes
+
+* **match:** decode purl qualifier values so the module-stream guard runs ([#100](https://github.com/Limozacloud/limoza-vDB/issues/100)) ([46d81c2](https://github.com/Limozacloud/limoza-vDB/commit/46d81c279631fc7f82d2f39f4619da6405ef7908))
+* **match:** take the version from the purl / cpe, ignore the version field ([#98](https://github.com/Limozacloud/limoza-vDB/issues/98)) ([6d8cef1](https://github.com/Limozacloud/limoza-vDB/commit/6d8cef1682ad2423b90f93210da1df49b63380eb))
+* **sync:** recover from interrupted updates and broken downloads ([#96](https://github.com/Limozacloud/limoza-vDB/issues/96)) ([368c8c8](https://github.com/Limozacloud/limoza-vDB/commit/368c8c842b67147a23f11cab0466363665163ec2))
+
 ## [1.0.2](https://github.com/Limozacloud/limoza-vDB/compare/v1.0.1...v1.0.2) (2026-12-15)
 
 
