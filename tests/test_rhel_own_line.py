@@ -110,3 +110,99 @@ def test_a_rule_of_a_person_is_not_settled_away(monkeypatch):
 def test_oracle_own_fix_of_another_line_is_settled(monkeypatch):
     own = _ora("el9", "1.0.9-10.0.1.el9_8.1")
     assert "CVE-1" not in _oracle(INHERITED + [own], monkeypatch)
+
+
+class _Spy(_Conn):
+    """Remembers the release scope the matcher put into its query."""
+
+    def __init__(self):
+        super().__init__([])
+        self.sql = []
+
+    def cursor(self):
+        spy = self
+
+        class Cur(_Cur):
+            def execute(self, sql, params=()):
+                spy.sql.append((sql, params))
+
+        return Cur([])
+
+
+def _scope(monkeypatch, default, host):
+    monkeypatch.setattr(m, "_RHEL_ASSUME_LATEST_MINOR", default)
+    spy = _Spy()
+    m.match(spy, "pkg:rpm/redhat/brotli@1.0.9-7.el9_6.3?distro=redhat-9.6", host=host)
+    return next(sql for sql, _ in spy.sql if "FROM affected" in sql)
+
+
+WHOLE_MAJOR, OWN_LINES = "split_part(release", "release = ANY"
+
+
+def test_request_flag_keeps_the_own_line_when_the_service_floats(monkeypatch):
+    assert OWN_LINES in _scope(monkeypatch, True, {"rhel_assume_latest_minor": False})
+
+
+def test_request_flag_floats_when_the_service_is_strict(monkeypatch):
+    assert WHOLE_MAJOR in _scope(monkeypatch, False, {"rhel_assume_latest_minor": True})
+
+
+def test_without_the_flag_the_service_default_decides(monkeypatch):
+    assert WHOLE_MAJOR in _scope(monkeypatch, True, None)
+    assert OWN_LINES in _scope(monkeypatch, False, {})
+
+
+def test_flag_that_is_not_a_boolean_is_ignored(monkeypatch):
+    assert WHOLE_MAJOR in _scope(monkeypatch, True, {"rhel_assume_latest_minor": "false"})
+    assert OWN_LINES in _scope(monkeypatch, False, {"rhel_assume_latest_minor": 1})
+
+
+class _Routed:
+    """Answers the own-scope query and the query for the other minor lines of the major with different rows."""
+
+    def __init__(self, own, other):
+        self.own, self.other, self.last = own, other, None
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=()):
+        self.last = self.other if "NOT (release" in sql else self.own
+
+    def fetchall(self):
+        return self.last
+
+
+def _own_scope(own, other, monkeypatch, host=None):
+    monkeypatch.setattr(m, "_RHEL_ASSUME_LATEST_MINOR", False)
+    return m.match(_Routed(own, other), "pkg:rpm/redhat/kernel-core@5.14.0-687.64.1.el9_8?distro=redhat-9.8", host=host)
+
+
+NINE_NINE = [_row("el9_9", "5.14.0-741.37.1.el9_9")]
+
+
+def test_cve_with_only_a_higher_minor_fix_stays_open_without_a_fix(monkeypatch):
+    findings = _own_scope([], NINE_NINE, monkeypatch)
+    assert findings == {"CVE-1": [("redhat", "affected", None, None, "rpm")]}
+
+
+def test_explicit_statement_for_the_own_scope_keeps_the_cve_out(monkeypatch):
+    own = [("CVE-1", "redhat", "el9", None, None, None, "rpm", "not_affected", None, None)]
+    assert _own_scope(own, NINE_NINE, monkeypatch) == {}
+
+
+def test_fix_on_a_lower_minor_line_is_no_statement_about_the_host(monkeypatch):
+    assert _own_scope([], [_row("el9_6", "5.14.0-570.135.1.el9_6")], monkeypatch) == {}
+
+
+def test_floating_mode_does_not_add_the_open_row(monkeypatch):
+    monkeypatch.setattr(m, "_RHEL_ASSUME_LATEST_MINOR", False)
+    found = m.match(_Routed([], NINE_NINE), "pkg:rpm/redhat/kernel-core@5.14.0-687.64.1.el9_8?distro=redhat-9.8",
+                    host={"rhel_assume_latest_minor": True})
+    assert found == {}      # the rows of the whole major come from the one query; the fake gives none for it

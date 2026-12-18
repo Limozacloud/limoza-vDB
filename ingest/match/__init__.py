@@ -52,6 +52,13 @@ _RHEL_ASSUME_LATEST_MINOR = os.environ.get("MATCH_RHEL_ASSUME_LATEST_MINOR", "")
     "1", "true", "yes", "on",
 )
 
+def _assume_latest_minor(host) -> bool:
+    """MATCH_RHEL_ASSUME_LATEST_MINOR is the default; a request can override it for its own components with
+    `"host": {"rhel_assume_latest_minor": true|false}`. Anything but a real boolean is ignored."""
+    flag = host.get("rhel_assume_latest_minor") if isinstance(host, dict) else None
+    return flag if isinstance(flag, bool) else _RHEL_ASSUME_LATEST_MINOR
+
+
 # Ubuntu's "-signed" kernel packages (secure-boot signature wrapper around a flavor's real
 # build, e.g. linux-image-*-gcp → upstream=linux-signed-gcp-6.17) are never tracked as their
 # own entity in Ubuntu's security data — only the base flavor build is (linux-gcp, linux-hwe,
@@ -1259,7 +1266,7 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
     if suse:                                         # SUSE → its own rows, see _fetch
         tail, extra = "", ()
     elif isinstance(rel, list):                     # rpm → match the major + minor streams
-        if _RHEL_ASSUME_LATEST_MINOR:               # central switch: whole major, every minor line
+        if _assume_latest_minor(host):              # whole major, every minor line (central switch or request flag)
             # rel[0] is the base `elN` stream (always first from _el_streams); split_part keeps every
             # row whose release base is that major (elN and all elN_M) so the latest minor's fix wins.
             tail, extra = "AND split_part(release, '_', 1) = %s", (rel[0],)
@@ -1408,6 +1415,24 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
             findings.pop(cid, None)
             if patched is not None:
                 patched.setdefault(cid, (fix, None))
+    # Own-line scoping (the host stays on its minor): a CVE whose only rows are fixes on a HIGHER minor line has no
+    # statement for the host's own line. It must not vanish, the host is not known to be safe: it stays open, without a fix.
+    # A row of the own scope (not_affected, affected, an own-line fix) is a statement and keeps the CVE out of this.
+    if ptype == "rpm" and not suse and isinstance(rel, list) and not _assume_latest_minor(host):
+        minors = [int(x.split("_", 1)[1]) for x in rel if "_" in x and x.split("_", 1)[1].isdigit()]
+        if minors:
+            own_cves = {r[0] for r in rows}
+            tail2, extra2 = "AND split_part(release, '_', 1) = %s AND NOT (release = ANY(%s))", (rel[0], rel)
+            if sources is not None:
+                tail2, extra2 = tail2 + " AND source = ANY(%s)", extra2 + (sources,)
+            with conn.cursor() as cur:
+                cur.execute(base + tail2, (eco, primary) + extra2)
+                other = cur.fetchall()
+            for cid, src, rel_row, _intro, fixed, _last, scheme, status, sraw, _ms in other:
+                m = re.fullmatch(r"el\d+_(\d+)", rel_row or "")
+                if (m and int(m.group(1)) > max(minors) and fixed and status == "fixed" and sraw not in _SKIP_RAW
+                        and cid not in own_cves and cid not in findings and cid not in (patched or {})):
+                    findings[cid] = [(src, "affected", None, None, scheme)]
     return findings
 
 
