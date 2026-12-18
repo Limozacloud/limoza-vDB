@@ -43,6 +43,27 @@ def _norm_cpe(cpe: str):
     return cpe_norm.canonical(cpe)[0]
 
 
+_FALLBACK_FILE = Path(__file__).resolve().parents[3] / "config" / "cpe_fallback.json"
+_FALLBACK = None
+
+
+def _fallback_table() -> dict:
+    """config/cpe_fallback.json: '<vendor>/<product>' → [CPE, …]; read once."""
+    global _FALLBACK
+    if _FALLBACK is None:
+        try:
+            _FALLBACK = json.loads(_FALLBACK_FILE.read_text(encoding="utf-8")).get("entries") or {}
+        except (OSError, ValueError):
+            _FALLBACK = {}
+    return _FALLBACK
+
+
+def _fallback_cpes(a: dict) -> list:
+    """The maintained fallback CPEs for a name-only entry, each validated against the NVD dictionary."""
+    key = f"{(a.get('vendor') or '').strip().lower()}/{(a.get('product') or '').strip().lower()}"
+    return list(dict.fromkeys(c for c in (_norm_cpe(x) for x in _fallback_table().get(key, [])) if c))
+
+
 def _clean(v):
     return None if str(v).strip().lower() in _VAGUE else v
 
@@ -152,6 +173,8 @@ def _file_rows(d: dict, covered=frozenset()):
             mapped = affected_mapper.VENDOR_CPE.get(((a.get("vendor") or "").strip().lower(),
                                    (a.get("product") or "").strip().lower()))
             cpes = [c for c in [_norm_cpe(mapped)] if c] if mapped else []
+        if not cpes and cid not in covered:                # still nobody else describes this CVE
+            cpes = _fallback_cpes(a)
         if not cpes:
             continue
         for cpe in cpes:

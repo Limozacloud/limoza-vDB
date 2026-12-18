@@ -1,0 +1,8 @@
+{
+  "_comment": "Fallback CPEs for CVE records that name a product (vendor + product) but carry no `cpes` field. Key: '<vendor>/<product>' exactly as the CNA writes it, lower case. Value: list of alternative CPEs; each one is checked against the NVD dictionary and the ones NVD does not know are dropped. Used only while no generic source (nvd, ghsa, osv, github_repo, nodejs) has rows for that CVE; once one has, the fallback stays silent. Add or change entries here, no code change needed.",
+  "entries": {
+    "nodejs/node": [
+      "cpe:2.3:a:nodejs:node.js:*:*:*:*:*:*:*:*"
+    ]
+  }
+}
