@@ -9,22 +9,7 @@ from __future__ import annotations
 
 import re
 
-# --- CNA records without a CPE: (vendor, product) of the record -> NVD CPE ---------------------------
-# Some CNAs identify the product by NAME only (no `cpes` field) but carry rich per-branch
-# version ranges that NVD collapses to a single mainline fix — e.g. the PSF/CPython records
-# give the real backport fix per branch ("< 3.13.14", "< 3.14.5") where NVD keeps only
-# "fixed 3.15.0". Map those (vendor, product) names to a CPE we can validate against NVD so the
-# per-branch ranges land in the cpe lane. The matcher's reach-any-fix-track logic then lets a
-# patched 3.13.14 host clear the NVD "< 3.15.0" row. Conservative/curated — extend per verified CNA.
-VENDOR_CPE = {
-    ("python software foundation", "cpython"): "cpe:2.3:a:python:python:*:*:*:*:*:*:*:*",
-    # JetBrains' CNA lists the IDEs by name with exact per-branch ranges (2026.2 < 2026.2.4, ...);
-    # NVD analysis follows weeks later. Only the products glance detects are mapped.
-    ("jetbrains", "pycharm"): "cpe:2.3:a:jetbrains:pycharm:*:*:*:*:*:*:*:*",
-    # The Apache CNA gives the exact range (e.g. 2.4.17 through 2.4.71) the day the CVE is published; NVD adds its
-    # CPE configuration days or weeks later. Until then the binary-walk (L2) Apache would not match at all.
-    ("apache software foundation", "apache http server"): "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
-}
+# CNA records without a CPE: (vendor, product) -> CPE is kept in config/cpe_fallback.json.
 
 # --- CPE product names that are not in the NVD dictionary --------------------------------------------
 # Modern .NET is filed under `.net_framework`; the matcher mirrors this fold for scanned CPEs.

@@ -14,7 +14,9 @@ def _record(affected, cid="CVE-2026-1"):
 
 def _rows(monkeypatch, record, covered=frozenset(), known=True):
     monkeypatch.setattr(cpe_norm, "canonical", lambda cpe: (cpe if known else None,))
-    monkeypatch.setattr(cvelistv5, "_FALLBACK", {"nodejs/node": [CPE], "acme/none": []})
+    monkeypatch.setattr(cvelistv5, "_FALLBACK", {"nodejs/node": {"mode": "fallback", "cpes": [CPE]},
+                                                 "acme/none": {"mode": "fallback", "cpes": []},
+                                                 "acme/always": {"mode": "always", "cpes": [CPE]}})
     return [dict(zip(COLS, r)) for r in cvelistv5._file_rows(record, covered)]
 
 
@@ -27,6 +29,12 @@ def test_name_only_record_gets_the_fallback_cpe(monkeypatch):
 
 def test_fallback_is_silent_once_another_source_describes_the_cve(monkeypatch):
     assert _rows(monkeypatch, _record([NODE]), covered={"CVE-2026-1"}) == []
+
+
+def test_always_mode_also_applies_next_to_another_source(monkeypatch):
+    acme = dict(NODE, vendor="acme", product="always")
+    rows = _rows(monkeypatch, _record([acme]), covered={"CVE-2026-1"})
+    assert [(r["cpe23"], r["fixed"]) for r in rows] == [(CPE, "26.15.1")]
 
 
 def test_own_cpes_win_over_the_fallback(monkeypatch):
@@ -44,6 +52,8 @@ def test_shipped_table_is_valid():
     cvelistv5._FALLBACK = None
     table = cvelistv5._fallback_table()
     assert "nodejs/node" in table
-    for key, cpes in table.items():
-        assert key == key.lower() and key.count("/") == 1
+    assert {"python software foundation/cpython", "jetbrains/pycharm", "apache software foundation/apache http server"} <= set(table)
+    for key, e in table.items():
+        cpes = e["cpes"]
+        assert key == key.lower() and key.count("/") == 1 and e["mode"] in ("fallback", "always")
         assert cpes and all(c.startswith("cpe:2.3:") and len(c.split(":")) == 13 for c in cpes)

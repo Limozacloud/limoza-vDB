@@ -18,7 +18,6 @@ import glob
 import json
 from pathlib import Path
 
-from ingest import affected_mapper
 from ingest.affected import cpe_norm, row
 from ingest.affected import status as st
 from ingest.affected.sources.ghsa import _eco_name, _purl_base
@@ -48,7 +47,7 @@ _FALLBACK = None
 
 
 def _fallback_table() -> dict:
-    """config/cpe_fallback.json: '<vendor>/<product>' → [CPE, …]; read once."""
+    """config/cpe_fallback.json: '<vendor>/<product>' → {mode, cpes}; read once."""
     global _FALLBACK
     if _FALLBACK is None:
         try:
@@ -58,10 +57,14 @@ def _fallback_table() -> dict:
     return _FALLBACK
 
 
-def _fallback_cpes(a: dict) -> list:
-    """The maintained fallback CPEs for a name-only entry, each validated against the NVD dictionary."""
+def _mapped_cpes(a: dict, covered: bool) -> list:
+    """The maintained CPEs for a name-only entry, each validated against the NVD dictionary.
+    mode 'fallback' only while no generic source describes the CVE; mode 'always' regardless."""
     key = f"{(a.get('vendor') or '').strip().lower()}/{(a.get('product') or '').strip().lower()}"
-    return list(dict.fromkeys(c for c in (_norm_cpe(x) for x in _fallback_table().get(key, [])) if c))
+    e = _fallback_table().get(key) or {}
+    if covered and e.get("mode") != "always":
+        return []
+    return list(dict.fromkeys(c for c in (_norm_cpe(x) for x in e.get("cpes") or []) if c))
 
 
 def _clean(v):
@@ -169,12 +172,8 @@ def _file_rows(d: dict, covered=frozenset()):
     got = False
     for a in cna.get("affected") or []:
         cpes = list(dict.fromkeys(c for c in (_norm_cpe(c) for c in (a.get("cpes") or [])) if c))
-        if not cpes:                                       # no cpes field → try the curated name map
-            mapped = affected_mapper.VENDOR_CPE.get(((a.get("vendor") or "").strip().lower(),
-                                   (a.get("product") or "").strip().lower()))
-            cpes = [c for c in [_norm_cpe(mapped)] if c] if mapped else []
-        if not cpes and cid not in covered:                # still nobody else describes this CVE
-            cpes = _fallback_cpes(a)
+        if not cpes:                                       # no cpes field → the maintained table
+            cpes = _mapped_cpes(a, cid in covered)
         if not cpes:
             continue
         for cpe in cpes:
