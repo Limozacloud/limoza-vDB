@@ -195,7 +195,9 @@ def parse_purl(purl):
     else:
         body, version = s, ""
     parts = body.split("/")
-    quals = dict(kv.split("=", 1) for kv in qs.split("&") if "=" in kv)
+    # glance percent-encodes the qualifier values too (`rpmmod=php%3A7.4%3A8100…`, `+` in `distro`), so decode them like
+    # the version above; otherwise `_mod_stream` finds no `:` and the module-stream guard never runs.
+    quals = {k: unquote(v) for k, v in (kv.split("=", 1) for kv in qs.split("&") if "=" in kv)}
     ptype = parts[0]
     namespace = parts[1] if len(parts) > 2 else None   # rpm/deb vendor (redhat/oracle/ubuntu/…)
     # rpm/deb: bare package name (namespace kept separately — it is the vendor, e.g. redhat);
