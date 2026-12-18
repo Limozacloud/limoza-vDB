@@ -1415,6 +1415,24 @@ def match(conn, purl, version=None, release=None, curations=None, servicing_trac
             findings.pop(cid, None)
             if patched is not None:
                 patched.setdefault(cid, (fix, None))
+    # Own-line scoping (the host stays on its minor): a CVE whose only rows are fixes on a HIGHER minor line has no
+    # statement for the host's own line. It must not vanish, the host is not known to be safe: it stays open, without a fix.
+    # A row of the own scope (not_affected, affected, an own-line fix) is a statement and keeps the CVE out of this.
+    if ptype == "rpm" and not suse and isinstance(rel, list) and not _assume_latest_minor(host):
+        minors = [int(x.split("_", 1)[1]) for x in rel if "_" in x and x.split("_", 1)[1].isdigit()]
+        if minors:
+            own_cves = {r[0] for r in rows}
+            tail2, extra2 = "AND split_part(release, '_', 1) = %s AND NOT (release = ANY(%s))", (rel[0], rel)
+            if sources is not None:
+                tail2, extra2 = tail2 + " AND source = ANY(%s)", extra2 + (sources,)
+            with conn.cursor() as cur:
+                cur.execute(base + tail2, (eco, primary) + extra2)
+                other = cur.fetchall()
+            for cid, src, rel_row, _intro, fixed, _last, scheme, status, sraw, _ms in other:
+                m = re.fullmatch(r"el\d+_(\d+)", rel_row or "")
+                if (m and int(m.group(1)) > max(minors) and fixed and status == "fixed" and sraw not in _SKIP_RAW
+                        and cid not in own_cves and cid not in findings and cid not in (patched or {})):
+                    findings[cid] = [(src, "affected", None, None, scheme)]
     return findings
 
 
