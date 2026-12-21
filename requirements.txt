@@ -6,3 +6,4 @@ PyJWT
 jmespath
 jsonschema
 univers
+google-genai

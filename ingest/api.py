@@ -596,6 +596,21 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._json(400, {"error": "since must be an ISO time"})
             self._json(200, out)
+        elif self.path == "/overlay" or self.path.startswith("/overlay/"):
+            payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+            if _SECRET and not payload:
+                return self._json(401, {"error": "unauthorized"})
+            from ingest import overlay
+            if self.path == "/overlay":
+                return self._json(200, {"overlays": overlay.list_all()})
+            try:
+                cid = self.path.rsplit("/", 1)[1]
+                approved, drafts = overlay.read_approved(cid), overlay.drafts(cid)
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            self._json(200 if (approved or drafts) else 404,
+                       {"cve_id": cid, "approved": approved, "drafts": drafts} if (approved or drafts)
+                       else {"error": "no overlay for this CVE"})
         elif self.path == "/curation":
             payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
             if _SECRET and not payload:
@@ -713,6 +728,40 @@ class Handler(BaseHTTPRequestHandler):
                 results = add_many(ids)
             match_cache.bump()
             self._json(200, {"results": results, "failed": sum(1 for r in results if "error" in r)})
+        elif self.path in ("/overlay", "/overlay/approve", "/overlay/reject", "/overlay/withdraw", "/overlay/apply"):
+            if _SECRET and "overlay_writer" not in _roles(payload):
+                return self._json(403, {"error": "overlay_writer role required"})
+            cid = normalize(body.get("cve_id") or "")
+            if not cid:
+                return self._json(400, {"error": "cve_id: a valid CVE id is required"})
+            from ingest import overlay
+            from ingest.addcve import fetch_record
+            from ingest.core.db import get_conn
+            who = (payload or {}).get("sub") or "unknown"
+            conn = get_conn()
+            try:
+                with _ADD_CVE_LOCK:
+                    if self.path == "/overlay":              # draft: the model is built only when it is needed
+                        out = overlay.draft(conn, cid, overlay.get_ai, fetch_record, force=bool(body.get("force")))
+                    elif self.path == "/overlay/approve":    # exactly the revision and fingerprint that was reviewed
+                        out = overlay.approve(conn, cid, int(body.get("revision")), str(body.get("sha256") or ""), who)
+                    elif self.path == "/overlay/reject":
+                        out = overlay.reject(cid, int(body.get("revision")), who)
+                    elif self.path == "/overlay/withdraw":
+                        out = overlay.withdraw(conn, cid, who)
+                    else:                                    # a file that was copied into approved/ by hand
+                        out = overlay.apply(conn, cid)
+                self._json(200, out)
+            except overlay.NoProvider as e:
+                self._json(503, {"error": f"AI provider not configured: {e}"})
+            except LookupError as e:
+                self._json(404, {"error": str(e)})
+            except (ValueError, TypeError) as e:
+                self._json(400, {"error": str(e)})
+            except Exception as e:
+                self._json(500, {"error": f"{type(e).__name__}: {e}"})
+            finally:
+                conn.close()
         elif self.path == "/curation":
             if _SECRET and "curation_writer" not in _roles(payload):
                 return self._json(403, {"error": "curation_writer role required"})
@@ -734,7 +783,7 @@ def main() -> int:
     if not _SECRET:
         print("WARNING: HASURA_JWT_SECRET not set — REST API is UNAUTHENTICATED", flush=True)
     print(f"limoza-vDB REST API on :{port}  "
-          f"(POST /match · POST/GET/DELETE /match/jobs · POST /lve · POST /add-cve · POST/GET /curation · GET /healthz)", flush=True)
+          f"(POST /match · POST/GET/DELETE /match/jobs · POST /lve · POST /add-cve · POST/GET /curation · POST/GET /overlay · GET /healthz)", flush=True)
     match_jobs.ensure_tables()
     match_jobs.start_workers(_bulk_match_cached)
     watch.ensure_tables()

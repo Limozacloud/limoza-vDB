@@ -45,6 +45,9 @@ services:
       - ghsa:/data/ghsa
       - osv:/data/osv
       - nodejs:/data/nodejs
+      # per-CVE overlay files (drafts/, approved/, history/): a host directory, so they survive the containers
+      # and can be copied to another server. See docs/running/rest-api.md.
+      - ./overlays:/data/overlays
       - exploitdb:/data/exploitdb
       - metasploit:/data/metasploit
       - nuclei:/data/nuclei
@@ -81,6 +84,8 @@ services:
       # only, fleet-wide. Default off. See docs/running/rest-api.md.
       MATCH_RHEL_ASSUME_LATEST_MINOR: ${MATCH_RHEL_ASSUME_LATEST_MINOR:-false}
     command: api
+    volumes:
+      - ./overlays:/data/overlays
     ports:
       - "8770:8770"
     depends_on:
