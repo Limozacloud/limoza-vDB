@@ -1,11 +1,10 @@
-"""Overlay files → affected (coord=cpe). Every APPROVED `<OVERLAY_DIR>/CVE-*.json` becomes rows, on each run.
+"""Overlay files → affected (coord=cpe). Every document in `<OVERLAY_DIR>/approved/` becomes rows, on each run.
 
-The files are written by a person or drafted by an AI (see ingest/overlay.py) and carry what the CVE record and the
-other sources lack, e.g. the CPE of a product the CNA names only by vendor and product. A file that does not validate
-is skipped with a message, never half read. `proposed` and `rejected` files add nothing.
+The files are drafted by a model or a person on the test server, reviewed and approved there (see ingest/overlay.py),
+and can be copied to another server's `approved/` directory. Only `approved/` is read: a draft never adds rows. A file
+that is not a valid approved document for its own CVE id (or whose fingerprint does not match its content) is skipped
+with a message and never stops the others.
 """
-import json
-
 from ingest import overlay
 from ingest.affected import cpe_norm
 
@@ -14,18 +13,9 @@ ORIGIN = SOURCE = overlay.ORIGIN
 
 def extract(conn, dirs):
     cpe_norm.load(conn)
-    canon = lambda c: cpe_norm.canonical(c)[0]
-    d = overlay.overlay_dir()
-    for p in sorted(d.glob("CVE-*.json")) if d.is_dir() else []:
-        try:
-            doc = json.loads(p.read_text(encoding="utf-8"))
-        except ValueError:
-            print(f"overlay: {p.name} is not valid JSON, skipped", flush=True)
-            continue
-        if doc.get("status") != "approved":
-            continue
-        errs = overlay.validate(doc, canon)
-        if errs or doc.get("cve_id") != p.stem:
-            print(f"overlay: {p.name} skipped: {'; '.join(errs) or 'cve_id does not match the file name'}", flush=True)
-            continue
+
+    def canon(cpe):
+        return cpe_norm.canonical(cpe)[0]
+
+    for _cve_id, doc in overlay.approved_documents(canon):
         yield from overlay.rows_for(doc, canon)

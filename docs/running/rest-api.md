@@ -248,19 +248,38 @@ a subset of that CVE's rows; `reason` is required, `created_by`/`expires_at` opt
 ### `GET /curation` — any valid token
 List all curation rules.
 
-### CVE overlay — `POST /overlay`, `POST /overlay/status` (role `overlay_writer`), `GET /overlay[/CVE-…]` (any valid token)
+### CVE overlay — `POST /overlay[/approve|/reject|/withdraw|/apply]` (role `overlay_writer`), `GET /overlay[/CVE-…]` (any valid token)
 Some CVE records name a product only by vendor and product, or write the versions as free text, so the CVE ends up
-with no `affected` row in the CPE lane and no scanner finding can match it. An *overlay* is one JSON file per CVE
-(`$OVERLAY_DIR/CVE-YYYY-N.json`, default `/data/overlays`) that adds the missing rows. Every file with status
-`approved` is turned into `affected` rows (source `overlay`) on each `vdb affected` run, so they survive rebuilds.
+with no `affected` row in the CPE lane and no scanner finding can match it. An *overlay* is a JSON file per CVE that adds
+the missing rows. The files live in `$OVERLAY_DIR` (default `/data/overlays`, a host directory mounted into `api` and
+`ingest` by the compose files, `./overlays`), so they survive the containers and can be copied to another server:
 
-`POST /overlay {"cve_id": "CVE-…", "force": false}` first checks what the database holds for the CVE. When it already
-has CPE-lane rows the answer is `complete` and no model is asked. Otherwise a model (`OVERLAY_AI=vertex` with
-`VERTEX_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`, `OVERLAY_AI_MODEL`; or `OVERLAY_AI=anthropic`) gets the CVE record, the existing
-rows, the NVD CPE candidates and the text of the pages the record links (https, public hosts, no redirects). Its answer is
-written as a `proposed` file only if every CPE exists in the NVD dictionary, the ranges are ordered and every quote it gives
-stands verbatim in the CVE text or in a fetched page. `POST /overlay/status {"cve_id", "status": "approved"|"rejected"|"proposed"}`
-is the review step; approving applies the rows at once.
+| Directory | Content |
+|---|---|
+| `drafts/CVE-….<revision>.json` | what a model (or a person) proposed. Never read by the daily run. |
+| `approved/CVE-….json` | the active revision. The `overlay` extractor turns every file here into `affected` rows (source `overlay`) on each `vdb affected` run. |
+| `history/CVE-….<time>.json` | approved revisions that were replaced or withdrawn. |
+
+Typical flow: the model runs once, on the test server; the approved file is copied to `approved/` of the production server
+(no model access needed there) and picked up by the next daily run, or at once with `POST /overlay/apply`.
+
+- `POST /overlay {"cve_id", "force"}` — first checks what the database holds for the CVE. When it already has CPE-lane
+  rows the answer is `complete` and no model is built or asked. Otherwise a model (`OVERLAY_AI=vertex` with `VERTEX_PROJECT`,
+  `GOOGLE_APPLICATION_CREDENTIALS`, `OVERLAY_AI_MODEL`; or `OVERLAY_AI=anthropic`) gets the CVE record, the existing rows, the
+  NVD CPE candidates and the text of the pages the record links (https, public addresses only, bound to the checked address,
+  no redirects). Its answer becomes a new **draft** revision only if every CPE exists in the NVD dictionary and is a
+  candidate of the CVE's named products, the ranges are ordered, every row cites quotes (indices into `evidence`) that
+  stand verbatim in the page they name, and the upper bound of each row appears literally in its quotes. A draft never
+  changes the approved revision.
+- `POST /overlay/approve {"cve_id", "revision", "sha256"}` — makes that draft the active overlay, only when `sha256` is the
+  fingerprint of the draft that was reviewed. The previous approved revision goes to `history/`.
+- `POST /overlay/reject {"cve_id", "revision"}` — marks a draft rejected; the approved revision stays.
+- `POST /overlay/withdraw {"cve_id"}` — takes the approved overlay out of use (file to `history/`, rows removed).
+- `POST /overlay/apply {"cve_id"}` — re-reads `approved/` for the CVE, e.g. after a file was copied there by hand.
+- `GET /overlay` lists CVEs with their approved revision and latest draft; `GET /overlay/CVE-…` returns both in full.
+
+A file in `approved/` that is not a valid approved document for its own CVE id, or whose fingerprint does not match its
+content, is skipped with a message and never stops the daily run.
 
 ### `POST /lve` and `POST /curation` can also run over [GraphQL](graphql.md)
 via `insert_lve_one` / `insert_curation_one` with the same role — the REST endpoints and the

@@ -604,10 +604,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/overlay":
                 return self._json(200, {"overlays": overlay.list_all()})
             try:
-                doc = overlay.read(self.path.rsplit("/", 1)[1])
+                cid = self.path.rsplit("/", 1)[1]
+                approved, drafts = overlay.read_approved(cid), overlay.drafts(cid)
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
-            self._json(200 if doc else 404, doc or {"error": "no overlay for this CVE"})
+            self._json(200 if (approved or drafts) else 404,
+                       {"cve_id": cid, "approved": approved, "drafts": drafts} if (approved or drafts)
+                       else {"error": "no overlay for this CVE"})
         elif self.path == "/curation":
             payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
             if _SECRET and not payload:
@@ -725,7 +728,7 @@ class Handler(BaseHTTPRequestHandler):
                 results = add_many(ids)
             match_cache.bump()
             self._json(200, {"results": results, "failed": sum(1 for r in results if "error" in r)})
-        elif self.path in ("/overlay", "/overlay/status"):
+        elif self.path in ("/overlay", "/overlay/approve", "/overlay/reject", "/overlay/withdraw", "/overlay/apply"):
             if _SECRET and "overlay_writer" not in _roles(payload):
                 return self._json(403, {"error": "overlay_writer role required"})
             cid = normalize(body.get("cve_id") or "")
@@ -734,29 +737,29 @@ class Handler(BaseHTTPRequestHandler):
             from ingest import overlay
             from ingest.addcve import fetch_record
             from ingest.core.db import get_conn
+            who = (payload or {}).get("sub") or "unknown"
             conn = get_conn()
             try:
-                if self.path == "/overlay":
-                    # draft: the DB is checked first; the AI is asked only when the cpe lane is missing (or force)
-                    with _ADD_CVE_LOCK:
-                        out = overlay.draft(conn, cid, overlay.get_ai(), fetch_record, force=bool(body.get("force")))
-                    return self._json(200, out)
-                new = body.get("status")
-                doc = overlay.read(cid)
-                if not doc:
-                    return self._json(404, {"error": "no overlay for this CVE"})
-                if new not in ("approved", "rejected", "proposed"):
-                    return self._json(400, {"error": "status must be approved, rejected or proposed"})
-                doc["status"] = new
-                doc["reviewed_by"] = (payload or {}).get("sub") or "unknown"
-                overlay.write(doc)
-                with _ADD_CVE_LOCK:                  # approved → rows now; otherwise any earlier rows leave
-                    out = overlay.apply(conn, cid)
-                self._json(200, {"cve_id": cid, "status": new, **out})
+                with _ADD_CVE_LOCK:
+                    if self.path == "/overlay":              # draft: the model is built only when it is needed
+                        out = overlay.draft(conn, cid, overlay.get_ai, fetch_record, force=bool(body.get("force")))
+                    elif self.path == "/overlay/approve":    # exactly the revision and fingerprint that was reviewed
+                        out = overlay.approve(conn, cid, int(body.get("revision")), str(body.get("sha256") or ""), who)
+                    elif self.path == "/overlay/reject":
+                        out = overlay.reject(cid, int(body.get("revision")), who)
+                    elif self.path == "/overlay/withdraw":
+                        out = overlay.withdraw(conn, cid, who)
+                    else:                                    # a file that was copied into approved/ by hand
+                        out = overlay.apply(conn, cid)
+                self._json(200, out)
             except overlay.NoProvider as e:
                 self._json(503, {"error": f"AI provider not configured: {e}"})
+            except LookupError as e:
+                self._json(404, {"error": str(e)})
+            except (ValueError, TypeError) as e:
+                self._json(400, {"error": str(e)})
             except Exception as e:
-                self._json(400, {"error": f"{type(e).__name__}: {e}"})
+                self._json(500, {"error": f"{type(e).__name__}: {e}"})
             finally:
                 conn.close()
         elif self.path == "/curation":
@@ -780,7 +783,7 @@ def main() -> int:
     if not _SECRET:
         print("WARNING: HASURA_JWT_SECRET not set — REST API is UNAUTHENTICATED", flush=True)
     print(f"limoza-vDB REST API on :{port}  "
-          f"(POST /match · POST/GET/DELETE /match/jobs · POST /lve · POST /add-cve · POST/GET /curation · GET /healthz)", flush=True)
+          f"(POST /match · POST/GET/DELETE /match/jobs · POST /lve · POST /add-cve · POST/GET /curation · POST/GET /overlay · GET /healthz)", flush=True)
     match_jobs.ensure_tables()
     match_jobs.start_workers(_bulk_match_cached)
     watch.ensure_tables()
