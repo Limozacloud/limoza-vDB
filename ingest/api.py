@@ -596,6 +596,18 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._json(400, {"error": "since must be an ISO time"})
             self._json(200, out)
+        elif self.path == "/overlay" or self.path.startswith("/overlay/"):
+            payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
+            if _SECRET and not payload:
+                return self._json(401, {"error": "unauthorized"})
+            from ingest import overlay
+            if self.path == "/overlay":
+                return self._json(200, {"overlays": overlay.list_all()})
+            try:
+                doc = overlay.read(self.path.rsplit("/", 1)[1])
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            self._json(200 if doc else 404, doc or {"error": "no overlay for this CVE"})
         elif self.path == "/curation":
             payload = _verify(self.headers.get("Authorization", "").removeprefix("Bearer ").strip())
             if _SECRET and not payload:
@@ -713,6 +725,40 @@ class Handler(BaseHTTPRequestHandler):
                 results = add_many(ids)
             match_cache.bump()
             self._json(200, {"results": results, "failed": sum(1 for r in results if "error" in r)})
+        elif self.path in ("/overlay", "/overlay/status"):
+            if _SECRET and "overlay_writer" not in _roles(payload):
+                return self._json(403, {"error": "overlay_writer role required"})
+            cid = normalize(body.get("cve_id") or "")
+            if not cid:
+                return self._json(400, {"error": "cve_id: a valid CVE id is required"})
+            from ingest import overlay
+            from ingest.addcve import fetch_record
+            from ingest.core.db import get_conn
+            conn = get_conn()
+            try:
+                if self.path == "/overlay":
+                    # draft: the DB is checked first; the AI is asked only when the cpe lane is missing (or force)
+                    with _ADD_CVE_LOCK:
+                        out = overlay.draft(conn, cid, overlay.get_ai(), fetch_record, force=bool(body.get("force")))
+                    return self._json(200, out)
+                new = body.get("status")
+                doc = overlay.read(cid)
+                if not doc:
+                    return self._json(404, {"error": "no overlay for this CVE"})
+                if new not in ("approved", "rejected", "proposed"):
+                    return self._json(400, {"error": "status must be approved, rejected or proposed"})
+                doc["status"] = new
+                doc["reviewed_by"] = (payload or {}).get("sub") or "unknown"
+                overlay.write(doc)
+                with _ADD_CVE_LOCK:                  # approved → rows now; otherwise any earlier rows leave
+                    out = overlay.apply(conn, cid)
+                self._json(200, {"cve_id": cid, "status": new, **out})
+            except overlay.NoProvider as e:
+                self._json(503, {"error": f"AI provider not configured: {e}"})
+            except Exception as e:
+                self._json(400, {"error": f"{type(e).__name__}: {e}"})
+            finally:
+                conn.close()
         elif self.path == "/curation":
             if _SECRET and "curation_writer" not in _roles(payload):
                 return self._json(403, {"error": "curation_writer role required"})

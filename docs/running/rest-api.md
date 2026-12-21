@@ -6,7 +6,7 @@ many components at once and gets matches back, with **no LLM and no per-call tok
 
 Auth: a Bearer HS256 JWT — the same token [`vdb create-token`](cli.md#create-token) mints —
 verified locally (no external call). `/match` accepts any valid token; `/lve` requires the
-`lve_writer` role, `/curation` the `curation_writer` role and `/add-cve` the `cve_writer` role.
+`lve_writer` role, `/curation` the `curation_writer` role, `/overlay` the `overlay_writer` role and `/add-cve` the `cve_writer` role.
 
 ## Endpoints
 
@@ -247,6 +247,20 @@ a subset of that CVE's rows; `reason` is required, `created_by`/`expires_at` opt
 
 ### `GET /curation` — any valid token
 List all curation rules.
+
+### CVE overlay — `POST /overlay`, `POST /overlay/status` (role `overlay_writer`), `GET /overlay[/CVE-…]` (any valid token)
+Some CVE records name a product only by vendor and product, or write the versions as free text, so the CVE ends up
+with no `affected` row in the CPE lane and no scanner finding can match it. An *overlay* is one JSON file per CVE
+(`$OVERLAY_DIR/CVE-YYYY-N.json`, default `/data/overlays`) that adds the missing rows. Every file with status
+`approved` is turned into `affected` rows (source `overlay`) on each `vdb affected` run, so they survive rebuilds.
+
+`POST /overlay {"cve_id": "CVE-…", "force": false}` first checks what the database holds for the CVE. When it already
+has CPE-lane rows the answer is `complete` and no model is asked. Otherwise a model (`OVERLAY_AI=vertex` with
+`VERTEX_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`, `OVERLAY_AI_MODEL`; or `OVERLAY_AI=anthropic`) gets the CVE record, the existing
+rows, the NVD CPE candidates and the text of the pages the record links (https, public hosts, no redirects). Its answer is
+written as a `proposed` file only if every CPE exists in the NVD dictionary, the ranges are ordered and every quote it gives
+stands verbatim in the CVE text or in a fetched page. `POST /overlay/status {"cve_id", "status": "approved"|"rejected"|"proposed"}`
+is the review step; approving applies the rows at once.
 
 ### `POST /lve` and `POST /curation` can also run over [GraphQL](graphql.md)
 via `insert_lve_one` / `insert_curation_one` with the same role — the REST endpoints and the
